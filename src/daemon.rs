@@ -21,7 +21,7 @@ use crate::protocol::huawei::receive::receive_session;
 use crate::protocol::huawei::send::send_files;
 use crate::protocol::lyra::mdns::{
     MDNS_ADDR, MDNS_PORT, LyraMdnsEvent, bind_mdns_socket, build_advertisement_packet,
-    build_ptr_query, is_lyra_query, parse_mdns_events, truncate_lyra_label,
+    build_ptr_query, match_lyra_query, mdns_host_label, parse_mdns_events, truncate_lyra_label,
 };
 use crate::protocol::lyra::receive::{is_eligible_initial_packet, receive_lyra_session};
 use crate::protocol::lyra::send::send_lyra_files;
@@ -60,7 +60,8 @@ impl Drop for BusyGuard {
 
 struct CachedPeer {
     info: PeerInfo,
-    last_seen: Instant,
+    expires_at: Instant,
+    lyra_group: Option<String>,
 }
 
 struct DaemonState {
@@ -82,7 +83,7 @@ struct DaemonState {
 impl DaemonState {
     fn visible_peers(&mut self) -> Vec<PeerInfo> {
         let now = Instant::now();
-        self.peers.retain(|_, v| now.duration_since(v.last_seen) < Duration::from_secs(15));
+        self.peers.retain(|_, v| now < v.expires_at);
         let mut list: Vec<PeerInfo> = self
             .peers
             .values()
@@ -339,7 +340,7 @@ async fn handle_rpc_request(
             }
         }
         RpcRequest::Send { peer, paths } => {
-            let (target_peer, lan, identity, display_name) = {
+            let (_busy_guard, target_peer, lan, identity, display_name) = {
                 let mut st = state.write().await;
                 let Some(p) = st.find_peer(&peer) else {
                     let names: Vec<String> = st.visible_peers().into_iter().map(|x| x.name).collect();
@@ -348,7 +349,10 @@ async fn handle_rpc_request(
                 let Some(lan) = st.lan.clone() else {
                     return RpcResponse::err("当前无可用物理局域网连接");
                 };
-                (p, lan, st.identity.clone(), st.cfg.name.clone())
+                let Some(guard) = BusyGuard::try_acquire(&st.busy) else {
+                    return RpcResponse::err("当前正有另一项传输进行中，请稍候再试");
+                };
+                (guard, p, lan, st.identity.clone(), st.cfg.name.clone())
             };
             let Ok(peer_ip) = target_peer.host.parse::<Ipv4Addr>() else {
                 return RpcResponse::err("无效的目标 IP");
@@ -488,7 +492,10 @@ async fn handle_incoming_huawei_tcp(
     let (_busy_guard, peer_name, peer_brand, identity, display_name, dest_dir, confirm_mode, trusted_only, auto_accept_trusted) = {
         let mut st = state.write().await;
         let peers = st.visible_peers();
-        let Some(p) = peers.into_iter().find(|p| p.host == peer_ip.to_string()) else {
+        let Some(p) = peers
+            .into_iter()
+            .find(|p| p.protocol == "huawei" && p.host == peer_ip.to_string())
+        else {
             warn!("忽略未发现来源 {peer_ip} 的连接");
             return;
         };
@@ -635,6 +642,7 @@ async fn handle_incoming_lyra_udp(
     label: Vec<u8>,
     state: Arc<RwLock<DaemonState>>,
     notifier: DesktopNotifier,
+    lyra_wake: Arc<Notify>,
 ) {
     let (dest_dir, confirm_mode, trusted_only) = {
         let st = state.read().await;
@@ -686,6 +694,7 @@ async fn handle_incoming_lyra_udp(
     .await;
 
     drop(_busy_guard);
+    lyra_wake.notify_one();
 
     match result {
         Ok(res) if res.accepted => {
@@ -966,7 +975,8 @@ pub async fn run_daemon(
         };
         let mdns_dest = SocketAddr::V4(SocketAddrV4::new(MDNS_ADDR, MDNS_PORT));
         let mut lyra_rx: Option<(tokio::net::UdpSocket, [u8; 4], u16)> = None;
-        let mut last_mdns_reply = Instant::now() - Duration::from_secs(5);
+        let mut last_mdns_reply: HashMap<Ipv4Addr, Instant> = HashMap::new();
+        let lyra_wake = Arc::new(Notify::new());
 
         let fw_lan = lan.clone();
         let fw = tokio::task::spawn_blocking(move || detect_firewall(Some(&fw_lan)))
@@ -1046,7 +1056,7 @@ pub async fn run_daemon(
                                 let now = Instant::now();
                                 let is_new = !st.peers.contains_key(&peer.id);
                                 if is_new && st.peers.len() >= MAX_TRACKED_PEERS {
-                                    st.peers.retain(|_, v| now.duration_since(v.last_seen) < Duration::from_secs(12));
+                                    st.peers.retain(|_, v| now < v.expires_at);
                                 }
                                 if !is_new || st.peers.len() < MAX_TRACKED_PEERS {
                                     st.peers.insert(peer.id.clone(), CachedPeer {
@@ -1060,7 +1070,8 @@ pub async fn run_daemon(
                                             protocol: "huawei".into(),
                                             medium: 0,
                                         },
-                                        last_seen: now,
+                                        expires_at: now + Duration::from_secs(30),
+                                        lyra_group: None,
                                     });
                                     if is_new {
                                         info!("[附近设备] {} [{} / {}] ({}:{})", peer.name, peer.brand, peer.kind, peer.host, peer.port);
@@ -1083,6 +1094,25 @@ pub async fn run_daemon(
                             };
                             let pkt = build_advertisement(lan.address, tcp_port, &recv_id, &dev_name, false);
                             let _ = udp_sock.send_to(&pkt, SocketAddr::V4(SocketAddrV4::new(peer.host, 5684))).await;
+                        }
+                    }
+                }
+                _ = lyra_wake.notified() => {
+                    if let Some(ref ms) = mdns_sock {
+                        let (busy, dev_name, trusted_only, xiaomi_enabled) = {
+                            let st = state.read().await;
+                            (st.busy.load(Ordering::Acquire), st.cfg.name.clone(), st.cfg.trusted_only, st.cfg.xiaomi_enabled)
+                        };
+                        if xiaomi_enabled && !trusted_only && !busy && lyra_rx.is_none()
+                            && let Ok(s) = tokio::net::UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(lan.address, 0))).await
+                            && let Ok(local_addr) = s.local_addr()
+                        {
+                            let mut id = [0u8; 4];
+                            rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut id);
+                            let label = truncate_lyra_label(&dev_name);
+                            let pkt = build_advertisement_packet(id, lan.address, local_addr.port(), &label, 120);
+                            let _ = ms.send_to(&pkt, mdns_dest).await;
+                            lyra_rx = Some((s, id, local_addr.port()));
                         }
                     }
                 }
@@ -1129,20 +1159,35 @@ pub async fn run_daemon(
                 } => {
                     if let Ok((n, SocketAddr::V4(src))) = res {
                         let pkt = &mdns_buf[..n];
-                        if is_lyra_query(pkt)
-                            && last_mdns_reply.elapsed() >= Duration::from_millis(500)
+                        let src_ip = *src.ip();
+                        if lan.contains(src_ip)
+                            && src_ip != lan.address
                             && let Some(ref ms) = mdns_sock
                             && let Some((_, id, port)) = lyra_rx.as_ref()
+                            && let Some(wants_unicast) = match_lyra_query(pkt, Some(&mdns_host_label(*id)))
                         {
-                            let (busy, dev_name, trusted_only, xiaomi_enabled) = {
-                                let st = state.read().await;
-                                (st.busy.load(Ordering::Acquire), st.cfg.name.clone(), st.cfg.trusted_only, st.cfg.xiaomi_enabled)
-                            };
-                            if xiaomi_enabled && !trusted_only && !busy {
-                                last_mdns_reply = Instant::now();
-                                let label = truncate_lyra_label(&dev_name);
-                                let adv = build_advertisement_packet(*id, lan.address, *port, &label, 120);
-                                let _ = ms.send_to(&adv, mdns_dest).await;
+                            let now = Instant::now();
+                            if last_mdns_reply.len() >= MAX_TRACKED_PEERS {
+                                last_mdns_reply.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
+                            }
+                            let rate_ok = last_mdns_reply
+                                .get(&src_ip)
+                                .map(|t| now.duration_since(*t) >= Duration::from_millis(400))
+                                .unwrap_or(true);
+                            if rate_ok {
+                                let (busy, dev_name, trusted_only, xiaomi_enabled) = {
+                                    let st = state.read().await;
+                                    (st.busy.load(Ordering::Acquire), st.cfg.name.clone(), st.cfg.trusted_only, st.cfg.xiaomi_enabled)
+                                };
+                                if xiaomi_enabled && !trusted_only && !busy {
+                                    last_mdns_reply.insert(src_ip, now);
+                                    let label = truncate_lyra_label(&dev_name);
+                                    let adv = build_advertisement_packet(*id, lan.address, *port, &label, 120);
+                                    let _ = ms.send_to(&adv, mdns_dest).await;
+                                    if wants_unicast || src.port() != MDNS_PORT {
+                                        let _ = ms.send_to(&adv, SocketAddr::V4(src)).await;
+                                    }
+                                }
                             }
                         }
                         let events = parse_mdns_events(pkt, src, &lan);
@@ -1156,14 +1201,21 @@ pub async fn run_daemon(
                                             if st.cfg.is_blocked(&c.peer_id) {
                                                 continue;
                                             }
-                                            let is_new = !st.peers.contains_key(&c.peer_id);
+                                            let group_key = format!("{}|{}|{}", c.host, c.instance_hex, c.kind);
+                                            let prev_in_group = st.peers.iter().any(|(_, v)| v.lyra_group.as_deref() == Some(&group_key));
+                                            // Deduplicate dual-medium (128/256) or port-rotated advertisements for the same Xiaomi device
+                                            st.peers.retain(|k, v| {
+                                                k == &c.peer_id || v.lyra_group.as_deref() != Some(&group_key)
+                                            });
+                                            let is_new = !st.peers.contains_key(&c.peer_id) && !prev_in_group;
                                             if is_new && st.peers.len() >= MAX_TRACKED_PEERS {
-                                                st.peers.retain(|_, v| now.duration_since(v.last_seen) < Duration::from_secs(15));
+                                                st.peers.retain(|_, v| now < v.expires_at);
                                             }
                                             if !is_new || st.peers.len() < MAX_TRACKED_PEERS {
                                                 if is_new {
                                                     info!("[附近设备] {} [Xiaomi / {}] ({}:{})", c.name, c.kind, c.host, c.port);
                                                 }
+                                                let ttl_secs = u64::from(c.ttl).clamp(20, 120);
                                                 st.peers.insert(c.peer_id.clone(), CachedPeer {
                                                     info: PeerInfo {
                                                         id: c.peer_id,
@@ -1175,7 +1227,8 @@ pub async fn run_daemon(
                                                         protocol: "lyra".into(),
                                                         medium: c.medium,
                                                     },
-                                                    last_seen: now,
+                                                    expires_at: now + Duration::from_secs(ttl_secs),
+                                                    lyra_group: Some(group_key),
                                                 });
                                             }
                                         }
@@ -1220,8 +1273,9 @@ pub async fn run_daemon(
                             let init_pkt = lyra_buf[..n].to_vec();
                             let st = Arc::clone(&state);
                             let ntf = notifier.clone();
+                            let wake = Arc::clone(&lyra_wake);
                             tokio::spawn(handle_incoming_lyra_udp(
-                                guard, rx_sock, src, init_pkt, lan.address, rx_id, label, st, ntf,
+                                guard, rx_sock, src, init_pkt, lan.address, rx_id, label, st, ntf, wake,
                             ));
                         }
                     }

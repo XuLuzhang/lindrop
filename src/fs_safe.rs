@@ -93,6 +93,27 @@ pub fn publish_exclusive(src: &Path, dest_dir: &Path, preferred_name: &str) -> R
                 return Ok(target);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(libc::EPERM | libc::EOPNOTSUPP | libc::ENOSYS | libc::EXDEV | libc::EACCES)
+                ) =>
+            {
+                // FAT32 / exFAT / vfat / FUSE / CIFS filesystems may not support hard links.
+                // Reserve the filename exclusively via O_CREAT|O_EXCL before moving or copying.
+                match fs::OpenOptions::new().create_new(true).write(true).open(&target) {
+                    Ok(_) => {
+                        if fs::rename(src, &target).is_err() {
+                            fs::copy(src, &target)
+                                .with_context(|| format!("copy to {}", target.display()))?;
+                            let _ = fs::remove_file(src);
+                        }
+                        return Ok(target);
+                    }
+                    Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(ce) => return Err(ce).with_context(|| format!("publish {}", target.display())),
+                }
+            }
             Err(e) => return Err(e).with_context(|| format!("publish {}", target.display())),
         }
     }

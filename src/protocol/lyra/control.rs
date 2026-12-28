@@ -14,6 +14,8 @@ pub const KCP_HEADER_LEN: usize = 24;
 pub const CONVERSATION: u32 = 0x1234_5678;
 pub const KCP_PUSH: u8 = 81;
 pub const KCP_ACK: u8 = 82;
+pub const KCP_WASK: u8 = 83;
+pub const KCP_WINS: u8 = 84;
 pub const MAX_FRAME: usize = 65535;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -103,22 +105,23 @@ fn read_varint(data: &[u8], pos: &mut usize) -> Result<u64> {
     bail!("bad_varint")
 }
 
-pub fn pb_fields_with_limit(data: &[u8], limit: usize) -> Result<PbMap> {
+/// Decode all protobuf fields in wire order (preserving repeated tags).
+pub fn pb_fields_all(data: &[u8], limit: usize) -> Result<Vec<(u32, PbVal)>> {
     if data.len() > limit {
         bail!("message_size");
     }
     let mut pos = 0;
-    let mut result = BTreeMap::new();
+    let mut result = Vec::new();
     while pos < data.len() {
         let key = read_varint(data, &mut pos)?;
         let tag = (key >> 3) as u32;
         let wire = (key & 7) as u8;
-        if tag == 0 || tag >= (1 << 29) || result.contains_key(&tag) || result.len() >= 128 {
+        if tag == 0 || tag >= (1 << 29) || result.len() >= 1024 {
             bail!("bad_tag");
         }
         match wire {
             0 => {
-                result.insert(tag, PbVal::Int(read_varint(data, &mut pos)?));
+                result.push((tag, PbVal::Int(read_varint(data, &mut pos)?)));
             }
             1 | 2 | 5 => {
                 let size = match wire {
@@ -129,7 +132,7 @@ pub fn pb_fields_with_limit(data: &[u8], limit: usize) -> Result<PbMap> {
                 if size > data.len() - pos {
                     bail!("field_size");
                 }
-                result.insert(tag, PbVal::Bytes(data[pos..pos + size].to_vec()));
+                result.push((tag, PbVal::Bytes(data[pos..pos + size].to_vec())));
                 pos += size;
             }
             _ => bail!("wire_type"),
@@ -138,56 +141,36 @@ pub fn pb_fields_with_limit(data: &[u8], limit: usize) -> Result<PbMap> {
     Ok(result)
 }
 
+pub fn pb_fields_with_limit(data: &[u8], limit: usize) -> Result<PbMap> {
+    let all = pb_fields_all(data, limit)?;
+    let mut result = BTreeMap::new();
+    for (tag, val) in all {
+        // Standard Protobuf wire semantics: last occurrence wins for non-repeated fields,
+        // tolerating extra/repeated extension fields added by newer HyperOS versions.
+        result.insert(tag, val);
+    }
+    Ok(result)
+}
+
 pub fn pb_fields(data: &[u8]) -> Result<PbMap> {
     pb_fields_with_limit(data, MAX_FRAME)
 }
 
-/// Decode protobuf fields allowing repeated tag `repeated_tag` (used for multi-file invitations).
+/// Decode protobuf fields allowing repeated tag `repeated_tag` up to 1 MiB (multi-file invitations).
 pub fn pb_fields_repeated(data: &[u8], repeated_tag: u32, max_repeats: usize) -> Result<(PbMap, Vec<Vec<u8>>)> {
-    if data.len() > 262_144 {
-        bail!("message_size");
-    }
-    let mut pos = 0;
+    let all = pb_fields_all(data, 1024 * 1024)?;
     let mut scalars = BTreeMap::new();
     let mut repeated = Vec::new();
-    while pos < data.len() {
-        let key = read_varint(data, &mut pos)?;
-        let tag = (key >> 3) as u32;
-        let wire = (key & 7) as u8;
-        if tag == 0 || tag >= (1 << 29) {
-            bail!("bad_tag");
-        }
-        match wire {
-            0 => {
-                if scalars.contains_key(&tag) || scalars.len() >= 128 {
-                    bail!("bad_tag");
-                }
-                scalars.insert(tag, PbVal::Int(read_varint(data, &mut pos)?));
+    for (tag, val) in all {
+        if tag == repeated_tag
+            && let PbVal::Bytes(slice) = val
+        {
+            if repeated.len() >= max_repeats {
+                bail!("too_many_entries");
             }
-            1 | 2 | 5 => {
-                let size = match wire {
-                    2 => read_varint(data, &mut pos)? as usize,
-                    1 => 8,
-                    _ => 4,
-                };
-                if size > data.len() - pos {
-                    bail!("field_size");
-                }
-                let slice = data[pos..pos + size].to_vec();
-                pos += size;
-                if tag == repeated_tag && wire == 2 {
-                    if repeated.len() >= max_repeats {
-                        bail!("too_many_entries");
-                    }
-                    repeated.push(slice);
-                } else {
-                    if scalars.contains_key(&tag) || scalars.len() >= 128 {
-                        bail!("bad_tag");
-                    }
-                    scalars.insert(tag, PbVal::Bytes(slice));
-                }
-            }
-            _ => bail!("wire_type"),
+            repeated.push(slice);
+        } else {
+            scalars.insert(tag, val);
         }
     }
     Ok((scalars, repeated))
@@ -324,16 +307,23 @@ impl Control {
             }
             let data = &packet[pos..pos + size];
             pos += size;
-            if (hdr.cmd != KCP_ACK && hdr.cmd != KCP_PUSH) || (hdr.cmd == KCP_ACK && size != 0) {
-                bail!("segment_command");
+            if !matches!(hdr.cmd, KCP_ACK | KCP_PUSH | KCP_WASK | KCP_WINS)
+                || (hdr.cmd != KCP_PUSH && size != 0)
+            {
+                bail!("segment_command ({})", hdr.cmd);
             }
             self.unacked
                 .retain(|&sent, _| !(sent < hdr.una || (hdr.cmd == KCP_ACK && hdr.sn == sent)));
+            if hdr.cmd == KCP_WASK {
+                let ts = self.start.elapsed().as_millis() as u32;
+                let _ = self.send_segment(KCP_WINS, 0, ts, &[]).await;
+                continue;
+            }
             if hdr.cmd != KCP_PUSH || hdr.sn >= self.recv_next.saturating_add(64) {
                 continue;
             }
-            if size == 0 || size > 1400 || hdr.frag >= 64 {
-                bail!("segment_size");
+            if size == 0 || size > 1500 || hdr.frag >= 64 {
+                bail!("segment_size ({size})");
             }
             if hdr.sn >= self.recv_next {
                 self.pending.entry(hdr.sn).or_insert_with(|| (hdr.frag, data.to_vec()));
@@ -448,6 +438,46 @@ impl Control {
             self.input(&pkt_buf[..n]).await?;
         }
         Ok(())
+    }
+
+    /// Non-blockingly process any pending UDP packets and answer physical heartbeats (`kind=9, type=4`)
+    /// without consuming non-heartbeat frames (used during large TCP file sends).
+    pub async fn poll_heartbeats(&mut self) -> Result<()> {
+        let mut pkt_buf = [0u8; 4096];
+        for _ in 0..8 {
+            match self.sock.try_recv(&mut pkt_buf) {
+                Ok(n) if n > 0 => {
+                    self.input(&pkt_buf[..n]).await?;
+                }
+                _ => break,
+            }
+        }
+        while self.buffer.len() >= 4 {
+            let size = u16::from_be_bytes([self.buffer[2], self.buffer[3]]) as usize;
+            if size < 4 || self.buffer.len() < size {
+                break;
+            }
+            if self.buffer[0] != 9 {
+                break;
+            }
+            let frame = self.buffer[..size].to_vec();
+            let Ok((_, physical)) = unpack(&frame) else {
+                break;
+            };
+            if pb_u64(&physical, 2) == Some(4)
+                && let Some(hb) = pb_bytes(&physical, 6)
+            {
+                self.buffer.drain(..size);
+                let pong = envelope(
+                    9,
+                    &pb_message(&[(2, PbVal::Int(5)), (7, PbVal::Bytes(hb.to_vec()))]),
+                )?;
+                self.write(&pong).await?;
+            } else {
+                break;
+            }
+        }
+        self.flush().await
     }
 
     pub async fn drain_unacked(&mut self, timeout: Duration) -> Result<()> {

@@ -94,6 +94,20 @@ mod tests {
         assert_eq!(super::control::norm_pb_u32(3916719190), Some(3916719190));
         assert_eq!(super::control::norm_pb_u32(18446744073331303510), Some(3916719190));
         assert_eq!(super::control::norm_pb_u32(0x1_0000_0000), None);
+        // Verify RFC 6762 QU-bit detection on mDNS queries
+        let mut qu_query = build_ptr_query();
+        let n = qu_query.len();
+        qu_query[n - 2] = 0x80; // set QU bit
+        assert_eq!(super::mdns::match_lyra_query(&qu_query, None), Some(true));
+        // Verify repeated/extra protobuf tags are tolerated (HyperOS forward compatibility)
+        let dup_pb = pb_message(&[
+            (1, PbVal::Int(1)),
+            (99, PbVal::Bytes(b"ext1".to_vec())),
+            (99, PbVal::Bytes(b"ext2".to_vec())),
+            (2, PbVal::Int(42)),
+        ]);
+        let parsed = super::control::pb_fields(&dup_pb).unwrap();
+        assert_eq!(super::control::pb_u64(&parsed, 2), Some(42));
     }
 
     #[test]

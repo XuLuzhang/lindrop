@@ -193,7 +193,7 @@ pub fn decode_advertisement(data: &[u8], host: Ipv4Addr, lan: &LanInterface) -> 
             .split(',')
             .filter_map(|kv| kv.split_once(':'))
             .any(|(k, v)| k == "osType" && v == "2");
-    let brand = if is_apple_compat { "Apple" } else { "Huawei" };
+    let brand = if is_apple_compat { "Linux/Mac" } else { "Huawei" };
 
     Ok(DiscoveredHuaweiPeer {
         id,

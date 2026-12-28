@@ -83,10 +83,11 @@ pub fn parse_express(data: &[u8], expected: u16) -> Result<ExpressRow> {
     if (k1, t1, l1, br, k2, t2, l2)
         != (257, 65535, data.len() - 8, expected, 256, expected, data.len() - 18)
     {
-        bail!("express_phase");
+        bail!("express_phase (got={br}, expected={expected})");
     }
     let mut result = BTreeMap::new();
     let mut pos = 18;
+    let mut count = 0usize;
     while pos < data.len() {
         if data.len() - pos < 8 {
             bail!("short_node");
@@ -95,10 +96,11 @@ pub fn parse_express(data: &[u8], expected: u16) -> Result<ExpressRow> {
         let tag = u16::from_be_bytes([data[pos + 2], data[pos + 3]]);
         let size = u32::from_be_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]) as usize;
         pos += 8;
-        if size > data.len() - pos || result.contains_key(&tag) || result.len() >= 64 {
+        if size > data.len() - pos || count >= 128 {
             bail!("invalid_node");
         }
         result.insert(tag, (kind, data[pos..pos + size].to_vec()));
+        count += 1;
         pos += size;
     }
     Ok(result)
@@ -208,10 +210,11 @@ fn port_parameters(info: &PbMap, connection: u64, inline: Option<&[u8]>) -> Resu
     let key: [u8; 32] = key_slice
         .try_into()
         .map_err(|_| anyhow::anyhow!("port_key_length (len={})", key_slice.len()))?;
-    let request = pb_u64(info, 1).ok_or_else(|| anyhow::anyhow!("port_request_id_missing"))?;
+    let req_raw = pb_u64(info, 1).ok_or_else(|| anyhow::anyhow!("port_request_id_missing"))?;
+    let req_norm = norm_pb_u32(req_raw).ok_or_else(|| anyhow::anyhow!("port_request_id_range ({req_raw})"))?;
     let ver = pb_u64(info, 2).unwrap_or(1);
-    if request == 0 || ver != 1 {
-        bail!("port_version (req={request}, ver={ver})");
+    if req_norm == 0 || ver != 1 {
+        bail!("port_version (req={req_norm}, ver={ver})");
     }
     let info_conn = match pb_u64(info, 3) {
         Some(raw) => Some(norm_pb_u32(raw).ok_or_else(|| anyhow::anyhow!("port_conn_range ({raw})"))?),
@@ -228,19 +231,19 @@ fn port_parameters(info: &PbMap, connection: u64, inline: Option<&[u8]>) -> Resu
         }
         let announced = pb_fields(raw_inline)?;
         let ann_conn = pb_u64(&announced, 3).and_then(norm_pb_u32);
+        let ann_req = pb_u64(&announced, 1).and_then(norm_pb_u32);
         if pb_u64(&announced, 2).unwrap_or(1) != 1
             || ann_conn != info_conn
             || info_conn.is_none()
-            || pb_u64(&announced, 1) != Some(request)
+            || ann_req != Some(req_norm)
             || pb_bytes(&announced, 4) != Some(key_slice)
         {
             bail!(
-                "port_conflict (conn={connection}, info_conn={info_conn:?}, ann_conn={ann_conn:?}, ann_req={:?}, req={request})",
-                pb_u64(&announced, 1)
+                "port_conflict (conn={connection}, info_conn={info_conn:?}, ann_conn={ann_conn:?}, ann_req={ann_req:?}, req={req_norm})"
             );
         }
     }
-    Ok((key, request))
+    Ok((key, req_raw))
 }
 
 /// Secondary encrypted UDP KCP event lane used by the receiver (`lyra_lane.py`).

@@ -68,7 +68,7 @@ pub fn is_eligible_initial_packet(lan: &LanInterface, peer: SocketAddrV4, packet
     };
     let size = hdr.len as usize;
     (hdr.conv, hdr.cmd, hdr.frag, hdr.sn, hdr.una) == (CONVERSATION, KCP_PUSH, 0, 0, 0)
-        && (4..=1400).contains(&size)
+        && (4..=1500).contains(&size)
         && KCP_HEADER_LEN + size <= packet.len()
         && packet[KCP_HEADER_LEN..KCP_HEADER_LEN + 2] == [0x09, 0x04]
 }
@@ -294,10 +294,17 @@ where
     let mut lane = Lane::new(lane_sock);
     lane.associate(&mut session).await.context("Lyra 通道协商失败")?;
 
-    // Keep main KCP control channel alive for physical heartbeats while waiting for user approval.
+    // Keep main KCP control channel alive for physical heartbeats across the entire transfer
+    // (including >60s large files): continue on idle timeouts, exit only on real socket/protocol errors.
     let mut main_ctrl = session.control;
     let _heartbeat_guard = AbortOnDrop(tokio::spawn(async move {
-        while main_ctrl.read(Duration::from_secs(60)).await.is_ok() {}
+        loop {
+            match main_ctrl.read(Duration::from_secs(30)).await {
+                Ok(_) => continue,
+                Err(e) if e.to_string().contains("control_timeout") => continue,
+                Err(_) => break,
+            }
+        }
     }));
 
     let tcp_listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(local_ip, 0))).await?;
@@ -353,10 +360,25 @@ where
 
     respond_business(&mut lane, &mut lane_serial, 2, req_serial, 0).await?;
 
-    let (mut tcp_stream, tcp_addr) =
-        tokio::time::timeout(Duration::from_secs(10), tcp_listener.accept())
-            .await
-            .map_err(|_| anyhow::anyhow!("等待发送端 TCP 连接超时"))??;
+    // Concurrently pump KCP retransmits/ACKs on `lane` while waiting for the peer's TCP connection
+    // so a single Wi-Fi UDP drop of the accept reply never stalls TCP connect.
+    let mut lane_pump_buf = vec![0u8; 4096];
+    let mut retransmit_tick = tokio::time::interval(Duration::from_millis(350));
+    let (mut tcp_stream, tcp_addr) = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            tokio::select! {
+                res = tcp_listener.accept() => return res,
+                _ = retransmit_tick.tick() => {
+                    let _ = lane.control.flush().await;
+                }
+                Ok(n) = lane.control.sock.recv(&mut lane_pump_buf) => {
+                    let _ = lane.control.input(&lane_pump_buf[..n]).await;
+                }
+            }
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("等待发送端 TCP 连接超时"))??;
     if tcp_addr.ip() != std::net::IpAddr::V4(*peer.ip()) {
         bail!("TCP 来源地址不匹配");
     }
@@ -398,6 +420,9 @@ where
         ))
         .await?;
         lane_serial = lane_serial.wrapping_add(1);
+        // Ensure the peer KCP-ACKed `choice(4)` (retransmitting every 350ms if Wi-Fi dropped it)
+        // before entering the un-cancellable `read_block` TCP loop.
+        let _ = lane.drain().await;
 
         let (tmp_path, mut file) = create_staging_file(dest_dir)?;
         cleanup.0.push(tmp_path.clone());
@@ -405,7 +430,7 @@ where
         let mut hasher = Sha256::new();
         loop {
             let block = tokio::time::timeout(
-                Duration::from_secs(15),
+                Duration::from_secs(30),
                 read_block(&mut tcp_stream, &tcp_key, stream, pos, entry.size - pos),
             )
             .await

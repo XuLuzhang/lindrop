@@ -112,6 +112,10 @@ pub fn build_ptr_query() -> Vec<u8> {
     pkt
 }
 
+pub fn mdns_host_label(ident: [u8; 4]) -> String {
+    format!("lindrop-{}", hex::encode(ident))
+}
+
 /// Build an mDNS response packet advertising our Lyra receiver (set `ttl = 0` for goodbye).
 pub fn build_advertisement_packet(
     ident: [u8; 4],
@@ -121,7 +125,7 @@ pub fn build_advertisement_packet(
     ttl: u32,
 ) -> Vec<u8> {
     let inst_upper = hex::encode_upper(ident);
-    let host_label = format!("lindrop-{}", hex::encode(ident));
+    let host_label = mdns_host_label(ident);
     let inst_name: [&[u8]; 4] = [inst_upper.as_bytes(), b"_lyra-mdns", b"_udp", b"local"];
     let host_name: [&[u8]; 2] = [host_label.as_bytes(), b"local"];
 
@@ -210,33 +214,49 @@ fn has_service_suffix(labels: &[Vec<u8>]) -> bool {
         && tail[2].eq_ignore_ascii_case(b"local")
 }
 
-/// Returns true if `raw` is an mDNS query asking for `_lyra-mdns._udp.local.` (or an instance under it).
-pub fn is_lyra_query(raw: &[u8]) -> bool {
+/// Check if `raw` is an mDNS query for `_lyra-mdns._udp.local.` (or our `<host>.local.` A record).
+/// Returns `Some(wants_unicast)` where `wants_unicast` reflects the RFC 6762 QU bit (`0x8000`).
+pub fn match_lyra_query(raw: &[u8], our_host: Option<&str>) -> Option<bool> {
     if raw.len() < 12 || raw.len() > 9000 {
-        return false;
+        return None;
     }
     let flags = u16::from_be_bytes([raw[2], raw[3]]);
     if (flags & 0x8000) != 0 || (flags & 0x7800) != 0 {
-        return false; // not a standard query
+        return None;
     }
     let qdcount = u16::from_be_bytes([raw[4], raw[5]]);
     let mut pos = 12;
+    let mut matched = false;
+    let mut wants_unicast = false;
     for _ in 0..qdcount {
-        let Some((labels, next)) = decode_dns_name(raw, pos) else {
-            return false;
-        };
+        let (labels, next) = decode_dns_name(raw, pos)?;
         if next + 4 > raw.len() {
-            return false;
+            return None;
         }
         let qtype = u16::from_be_bytes([raw[next], raw[next + 1]]);
+        let qclass = u16::from_be_bytes([raw[next + 2], raw[next + 3]]);
         pos = next + 4;
-        if has_service_suffix(&labels)
-            && matches!(qtype, DNS_TYPE_PTR | DNS_TYPE_TXT | DNS_TYPE_SRV | DNS_TYPE_ANY)
-        {
-            return true;
+        let is_service = has_service_suffix(&labels)
+            && matches!(qtype, DNS_TYPE_PTR | DNS_TYPE_TXT | DNS_TYPE_SRV | DNS_TYPE_ANY);
+        let is_our_host = our_host.is_some_and(|h| {
+            labels.len() == 2
+                && labels[0].eq_ignore_ascii_case(h.as_bytes())
+                && labels[1].eq_ignore_ascii_case(b"local")
+                && matches!(qtype, DNS_TYPE_A | DNS_TYPE_ANY)
+        });
+        if is_service || is_our_host {
+            matched = true;
+            if (qclass & 0x8000) != 0 {
+                wants_unicast = true;
+            }
         }
     }
-    false
+    matched.then_some(wants_unicast)
+}
+
+/// Returns true if `raw` is an mDNS query asking for `_lyra-mdns._udp.local.` (or an instance under it).
+pub fn is_lyra_query(raw: &[u8]) -> bool {
+    match_lyra_query(raw, None).is_some()
 }
 
 fn parse_txt_strings(rdata: &[u8]) -> Option<Vec<&[u8]>> {

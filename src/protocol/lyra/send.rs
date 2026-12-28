@@ -129,12 +129,13 @@ impl ExpressSender {
     async fn read_proxy(&mut self, expected: u8, timeout: Duration) -> Result<Vec<u8>> {
         let key = self.session.key.ok_or_else(|| anyhow::anyhow!("missing_key"))?;
         let packet = self.session.control.read(timeout).await?;
+        let hdr = &packet[..packet.len().min(6)];
         if packet.len() < 33 || packet[0..2] != [33, 4] {
-            bail!("expected_proxy");
+            bail!("expected_proxy (len={}, hdr={hdr:02x?})", packet.len());
         }
         let data = aes256_gcm_decrypt(&key, &packet[5..])?;
         if data.len() < 16 || data[2] != expected {
-            bail!("proxy_kind");
+            bail!("proxy_kind (got={:?}, expected={expected})", data.get(2));
         }
         Ok(data[16..].to_vec())
     }
@@ -169,17 +170,52 @@ impl ExpressSender {
     }
 
     async fn event(&mut self, expected: u16, timeout: Duration) -> Result<ExpressRow> {
-        let body = self.read_proxy(1, timeout).await?;
-        if body.len() < 12 || body[4] != 0x82 {
-            bail!("rtm_header");
-        }
-        let rtm_len = u16::from_be_bytes([body[6], body[7]]) as usize;
-        let rtm_zero = u16::from_be_bytes([body[8], body[9]]);
-        let rtm_one = u16::from_be_bytes([body[10], body[11]]);
-        if rtm_len != body.len() - 4 || rtm_zero != 0 || rtm_one != 1 {
-            bail!("rtm_header");
-        }
-        parse_express(&body[12..], expected)
+        let mut assembled = Vec::new();
+        let mut index = 0u16;
+        let mut total = 0u16;
+        tokio::time::timeout(timeout, async {
+            loop {
+                let body = self.read_proxy(1, timeout).await?;
+                if body.len() < 8 || body[4] != 0x82 {
+                    bail!("rtm_header (len={}, b4={:?})", body.len(), body.get(4));
+                }
+                let rtm_off = (body[5] & 15) as usize;
+                let (at, count, payload_start) = if rtm_off == 4 {
+                    (0u16, 1u16, 8usize)
+                } else {
+                    if body.len() < 12 {
+                        bail!("rtm_header_short (len={})", body.len());
+                    }
+                    let rtm_len = u16::from_be_bytes([body[6], body[7]]) as usize;
+                    if rtm_len != body.len() - 4 {
+                        bail!("rtm_len_mismatch (declared={rtm_len}, actual={})", body.len() - 4);
+                    }
+                    let at = u16::from_be_bytes([body[8], body[9]]);
+                    let cnt = u16::from_be_bytes([body[10], body[11]]);
+                    (at, cnt, 12usize)
+                };
+                if index == 0 {
+                    total = count;
+                }
+                if at != index || count != total || !(1..=128).contains(&count) {
+                    bail!("rtm_fragment (at={at}, idx={index}, count={count}, total={total})");
+                }
+                let slice = &body[payload_start..];
+                if assembled.len() + slice.len() > 1_048_576 {
+                    bail!("rtm_size");
+                }
+                assembled.extend_from_slice(slice);
+                index += 1;
+                if index == total {
+                    break;
+                }
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("rtm_event_timeout"))??;
+
+        parse_express(&assembled, expected)
     }
 
     async fn post(&mut self, data: &[u8]) -> Result<()> {
@@ -388,27 +424,33 @@ pub async fn send_lyra_files(
         let mut file = File::open(&item.path)
             .with_context(|| format!("打开文件失败: {}", item.path.display()))?;
         let mut pos = 0u64;
+        let mut last_hb = std::time::Instant::now();
         while pos < item.size {
             let want = ((item.size - pos) as usize).min(CHUNK_SIZE);
             file.read_exact(&mut buf[..want])?;
             let block = encode_block(&tcp_key, pos, &buf[..want], stream_id)?;
             let lane_i = if parallel == 2 { stripe_idx % lanes.len() } else { 0 };
             stripe_idx = stripe_idx.wrapping_add(1);
-            tokio::time::timeout(Duration::from_secs(10), lanes[lane_i].write_all(&block))
+            tokio::time::timeout(Duration::from_secs(15), lanes[lane_i].write_all(&block))
                 .await
                 .map_err(|_| anyhow::anyhow!("发送文件分块超时"))??;
             pos += want as u64;
+            if last_hb.elapsed() >= Duration::from_millis(250) {
+                let _ = express.session.control.poll_heartbeats().await;
+                last_hb = std::time::Instant::now();
+            }
         }
         // Empty EOF marker block
         let eof_block = encode_block(&tcp_key, pos, &[], stream_id)?;
         let lane_i = if parallel == 2 { stripe_idx % lanes.len() } else { 0 };
         stripe_idx = stripe_idx.wrapping_add(1);
-        tokio::time::timeout(Duration::from_secs(10), lanes[lane_i].write_all(&eof_block))
+        tokio::time::timeout(Duration::from_secs(15), lanes[lane_i].write_all(&eof_block))
             .await
             .map_err(|_| anyhow::anyhow!("发送结束块超时"))??;
         lanes[lane_i].flush().await?;
 
-        let done = express.event(5, Duration::from_secs(15)).await?;
+        let done_secs = (30 + item.size / (16 * 1024 * 1024)).min(180);
+        let done = express.event(5, Duration::from_secs(done_secs)).await?;
         if val_u32(&done, 1)? != stream_id || val_u32(&done, 2)? != 1 {
             bail!("stream_failed");
         }
@@ -416,11 +458,7 @@ pub async fn send_lyra_files(
 
     let finish_body = pb_message(&[(1, PbVal::Int(2)), (2, PbVal::Bytes(task_id.clone()))]);
     express.post(&business(2, 7, &finish_body)).await?;
-    let receipt_secs = if is_batch {
-        (60 + total_bytes / (16 * 1024 * 1024)).min(300)
-    } else {
-        40
-    };
+    let receipt_secs = (60 + total_bytes / (16 * 1024 * 1024)).min(300);
     express
         .receipt(
             8,

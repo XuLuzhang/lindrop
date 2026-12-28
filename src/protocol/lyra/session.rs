@@ -6,9 +6,10 @@
 //! Ported from GPL-3.0 upstream `TakeruF/androp` (`lyra_session.py`, `lyra_receiver.py`).
 
 use crate::protocol::lyra::control::{
-    Control, PbMap, PbVal, envelope, norm_pb_u32, pb_bytes, pb_fields, pb_message, pb_u64, unpack,
+    Control, MAX_FRAME, PbMap, PbVal, envelope, norm_pb_u32, pb_bytes, pb_fields, pb_fields_all,
+    pb_message, pb_u64, unpack,
 };
-use tracing::{info, warn};
+use tracing::info;
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use anyhow::{Result, bail};
@@ -105,11 +106,22 @@ impl Agreement {
         if pb_u64(&phase, 1) != Some(expect_phase) {
             bail!("agreement_phase");
         }
-        let suite_wrap = pb_fields(pb_bytes(&phase, expect_tag).ok_or_else(|| anyhow::anyhow!("agreement_suite"))?)?;
-        let suite = pb_fields(pb_bytes(&suite_wrap, 1).ok_or_else(|| anyhow::anyhow!("agreement_suite"))?)?;
-        if pb_u64(&suite, 1) != Some(1) || pb_u64(&suite, 3) != Some(32) || pb_u64(&suite, 4) != Some(2) {
-            bail!("unsupported_suite");
+        let suite_wrap_raw = pb_bytes(&phase, expect_tag).ok_or_else(|| anyhow::anyhow!("agreement_suite"))?;
+        let suite_entries = pb_fields_all(suite_wrap_raw, MAX_FRAME)?;
+        let mut matched_suite: Option<PbMap> = None;
+        for (tag, val) in suite_entries {
+            if tag == 1
+                && let PbVal::Bytes(raw_suite) = val
+                && let Ok(s) = pb_fields(&raw_suite)
+                && pb_u64(&s, 1) == Some(1)
+                && pb_u64(&s, 3) == Some(32)
+                && pb_u64(&s, 4) == Some(2)
+            {
+                matched_suite = Some(s);
+                break;
+            }
         }
+        let suite = matched_suite.ok_or_else(|| anyhow::anyhow!("unsupported_suite"))?;
         let peer_nonce = pb_bytes(&suite, 2).ok_or_else(|| anyhow::anyhow!("invalid_nonce"))?;
         if peer_nonce.len() != 32 {
             bail!("invalid_nonce");
@@ -169,18 +181,17 @@ impl Session {
         if family != 17 {
             bail!("expected_logical");
         }
-        let peer = pb_u64(&outer, 1)
-            .and_then(norm_pb_u32)
-            .ok_or_else(|| anyhow::anyhow!("remote_id"))?;
-        if peer == 0 {
+        let peer_raw = pb_u64(&outer, 1).ok_or_else(|| anyhow::anyhow!("remote_id"))?;
+        let peer_norm = norm_pb_u32(peer_raw).ok_or_else(|| anyhow::anyhow!("remote_id"))?;
+        if peer_norm == 0 {
             bail!("remote_id");
         }
         if let Some(prev) = self.remote
-            && prev != peer
+            && norm_pb_u32(prev) != Some(peer_norm)
         {
             bail!("remote_changed");
         }
-        self.remote = Some(peer);
+        self.remote = Some(peer_raw);
         let raw = pb_bytes(&outer, 5).ok_or_else(|| anyhow::anyhow!("missing_payload"))?;
         let protected = pb_u64(&outer, 4).unwrap_or(0);
         if protected != u64::from(self.key.is_some()) {
@@ -280,6 +291,7 @@ pub struct ReceiverSession {
     pub control: Control,
     pub remote: Option<u64>,
     pub connection: u64,
+    pub connection_raw: u64,
     pub key: Option<[u8; 32]>,
     pub inline_port: Option<Vec<u8>>,
 }
@@ -290,6 +302,7 @@ impl ReceiverSession {
             control,
             remote: None,
             connection: 0,
+            connection_raw: 0,
             key: None,
             inline_port: None,
         }
@@ -303,14 +316,14 @@ impl ReceiverSession {
         }
         if self.remote.is_none() {
             let remote = pb_u64(&outer, 1).ok_or_else(|| anyhow::anyhow!("logical_id"))?;
-            let conn = pb_u64(&outer, 3)
-                .and_then(norm_pb_u32)
-                .ok_or_else(|| anyhow::anyhow!("logical_id"))?;
+            let conn_raw = pb_u64(&outer, 3).ok_or_else(|| anyhow::anyhow!("logical_id"))?;
+            let conn = norm_pb_u32(conn_raw).ok_or_else(|| anyhow::anyhow!("logical_id"))?;
             if !(1..=255).contains(&remote) || conn == 0 || pb_u64(&outer, 2).unwrap_or(0) != 0 {
                 bail!("logical_id");
             }
             self.remote = Some(remote);
             self.connection = conn;
+            self.connection_raw = conn_raw;
         } else if pb_u64(&outer, 1) != self.remote
             || pb_u64(&outer, 2) != Some(1)
             || pb_u64(&outer, 3).and_then(norm_pb_u32) != Some(self.connection)
@@ -337,7 +350,7 @@ impl ReceiverSession {
         let mut header = vec![
             (1u32, PbVal::Int(1)),
             (2, PbVal::Int(remote)),
-            (3, PbVal::Int(self.connection)),
+            (3, PbVal::Int(self.connection_raw)),
         ];
         if let Some(ref k) = self.key {
             body = aes256_gcm_encrypt(k, &body)?;
@@ -406,63 +419,10 @@ impl ReceiverSession {
         if pb_bytes(&req, 2) != Some(service.as_slice()) || pb_u64(&req, 4) != Some(EVERYONE) {
             bail!("service_mismatch");
         }
-/// Tolerantly scan a protobuf message for a length-delimited field `target_tag`,
-/// even if other tags in the message repeat (e.g. HyperOS identity capability lists).
-fn extract_pb_bytes_field(data: &[u8], target_tag: u32) -> Option<Vec<u8>> {
-    fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
-        let mut val = 0u64;
-        for shift in (0..64).step_by(7) {
-            let b = *buf.get(*pos)?;
-            *pos += 1;
-            if shift == 63 && b > 1 {
-                return None;
-            }
-            val |= ((b & 0x7F) as u64) << shift;
-            if b < 128 {
-                return Some(val);
-            }
-        }
-        None
-    }
-    let mut pos = 0;
-    while pos < data.len() {
-        let key = read_varint(data, &mut pos)?;
-        let tag = (key >> 3) as u32;
-        let wire = (key & 7) as u8;
-        match wire {
-            0 => {
-                read_varint(data, &mut pos)?;
-            }
-            1 => pos = pos.checked_add(8)?,
-            5 => pos = pos.checked_add(4)?,
-            2 => {
-                let len = read_varint(data, &mut pos)? as usize;
-                let end = pos.checked_add(len)?;
-                if end > data.len() {
-                    return None;
-                }
-                if tag == target_tag {
-                    return Some(data[pos..end].to_vec());
-                }
-                pos = end;
-            }
-            _ => return None,
-        }
-        if pos > data.len() {
-            return None;
-        }
-    }
-    None
-}
-
-        if let Some(id_bytes) = pb_bytes(&req, 3) {
-            self.inline_port = match pb_fields(id_bytes) {
-                Ok(id_map) => pb_bytes(&id_map, 10).map(|b| b.to_vec()),
-                Err(err) => {
-                    warn!("[小米互传] identity protobuf 含重复/扩展字段 ({err})，启用容错扫描提取 tag 10");
-                    extract_pb_bytes_field(id_bytes, 10)
-                }
-            };
+        if let Some(id_bytes) = pb_bytes(&req, 3)
+            && let Ok(id_map) = pb_fields(id_bytes)
+        {
+            self.inline_port = pb_bytes(&id_map, 10).map(|b| b.to_vec());
         }
         let our_id = pb_message(&[
             (1, PbVal::Int(2)),

@@ -25,7 +25,9 @@ impl LanInterface {
     }
 
     pub fn contains(&self, ip: Ipv4Addr) -> bool {
-        (u32::from(ip) & u32::from(self.netmask)) == (u32::from(self.address) & u32::from(self.netmask))
+        let mask = u32::from(self.netmask);
+        let in_net = (u32::from(ip) & mask) == (u32::from(self.address) & mask);
+        in_net && ip != self.network_addr() && ip != self.broadcast_addr()
     }
 
     pub fn cidr(&self) -> String {
