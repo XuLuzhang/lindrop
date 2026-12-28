@@ -90,6 +90,10 @@ mod tests {
 
         // Verify label truncation preserves UTF-8 char boundaries
         assert!(truncate_lyra_label("这是一台很长的银河麒麟电脑").len() <= 15);
+        // Verify protobuf signed int32 sign-extension normalization (Xiaomi HyperOS conn IDs with bit 31 set)
+        assert_eq!(super::control::norm_pb_u32(3916719190), Some(3916719190));
+        assert_eq!(super::control::norm_pb_u32(18446744073331303510), Some(3916719190));
+        assert_eq!(super::control::norm_pb_u32(0x1_0000_0000), None);
     }
 
     #[test]

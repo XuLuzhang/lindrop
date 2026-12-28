@@ -44,6 +44,16 @@ pub fn pb_u64(map: &PbMap, tag: u32) -> Option<u64> {
     map.get(&tag).and_then(PbVal::as_u64)
 }
 
+/// Normalize a 32-bit protobuf integer that may be wire-encoded either as `uint32`
+/// (`0..=0xFFFF_FFFF`) or as sign-extended negative `int32` (`0xFFFF_FFFF_8000_0000..=u64::MAX`).
+pub fn norm_pb_u32(v: u64) -> Option<u64> {
+    if v <= 0xffff_ffff || v >= 0xffff_ffff_8000_0000 {
+        Some((v as u32) as u64)
+    } else {
+        None
+    }
+}
+
 pub fn pb_bytes(map: &PbMap, tag: u32) -> Option<&[u8]> {
     map.get(&tag).and_then(PbVal::as_bytes)
 }

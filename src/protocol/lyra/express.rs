@@ -6,8 +6,8 @@
 //! Ported from GPL-3.0 upstream `TakeruF/androp` (`lyra_express.py`, `lyra_lane.py`, `lyra_receiver.py`).
 
 use crate::protocol::lyra::control::{
-    CONVERSATION, Control, KCP_HEADER_LEN, KCP_PUSH, KcpHeader, PbMap, PbVal, pb_bytes, pb_fields,
-    pb_message, pb_u64,
+    CONVERSATION, Control, KCP_HEADER_LEN, KCP_PUSH, KcpHeader, PbMap, PbVal, norm_pb_u32,
+    pb_bytes, pb_fields, pb_message, pb_u64,
 };
 use crate::protocol::lyra::session::{ReceiverSession, aes256_gcm_decrypt, aes256_gcm_encrypt};
 use aes_gcm::aead::Aead;
@@ -213,7 +213,10 @@ fn port_parameters(info: &PbMap, connection: u64, inline: Option<&[u8]>) -> Resu
     if request == 0 || ver != 1 {
         bail!("port_version (req={request}, ver={ver})");
     }
-    let info_conn = pb_u64(info, 3);
+    let info_conn = match pb_u64(info, 3) {
+        Some(raw) => Some(norm_pb_u32(raw).ok_or_else(|| anyhow::anyhow!("port_conn_range ({raw})"))?),
+        None => None,
+    };
     if info_conn.unwrap_or(connection) != connection {
         let raw_inline = inline.ok_or_else(|| {
             anyhow::anyhow!(
@@ -224,15 +227,15 @@ fn port_parameters(info: &PbMap, connection: u64, inline: Option<&[u8]>) -> Resu
             bail!("port_session_len (len={})", raw_inline.len());
         }
         let announced = pb_fields(raw_inline)?;
+        let ann_conn = pb_u64(&announced, 3).and_then(norm_pb_u32);
         if pb_u64(&announced, 2).unwrap_or(1) != 1
-            || pb_u64(&announced, 3) != info_conn
+            || ann_conn != info_conn
             || info_conn.is_none()
             || pb_u64(&announced, 1) != Some(request)
             || pb_bytes(&announced, 4) != Some(key_slice)
         {
             bail!(
-                "port_conflict (conn={connection}, info_conn={info_conn:?}, ann_conn={:?}, ann_req={:?}, req={request})",
-                pb_u64(&announced, 3),
+                "port_conflict (conn={connection}, info_conn={info_conn:?}, ann_conn={ann_conn:?}, ann_req={:?}, req={request})",
                 pb_u64(&announced, 1)
             );
         }

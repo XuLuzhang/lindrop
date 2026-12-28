@@ -7,7 +7,7 @@
 
 use crate::fs_safe::safe_filename_key;
 use crate::protocol::lyra::control::{
-    Control, PbVal, pb_bytes, pb_fields, pb_message, pb_u64,
+    Control, PbVal, norm_pb_u32, pb_bytes, pb_fields, pb_message, pb_u64,
 };
 use crate::protocol::lyra::express::{
     ExpressRow, business, business_part, choice, encode_block, node, number, offset, parse_express,
@@ -149,8 +149,10 @@ impl ExpressSender {
         .await?;
         let raw_reply = self.read_proxy(6, Duration::from_secs(8)).await?;
         let reply = pb_fields(&raw_reply)?;
-        let ch = pb_u64(&reply, 2).ok_or_else(|| anyhow::anyhow!("proxy_rejected"))?;
-        if pb_u64(&reply, 3).unwrap_or(0) != 0 || ch == 0 || ch > 0xffff_ffff {
+        let ch = pb_u64(&reply, 2)
+            .and_then(norm_pb_u32)
+            .ok_or_else(|| anyhow::anyhow!("proxy_rejected"))?;
+        if pb_u64(&reply, 3).unwrap_or(0) != 0 || ch == 0 {
             bail!("proxy_rejected");
         }
         self.channel = ch as u32;

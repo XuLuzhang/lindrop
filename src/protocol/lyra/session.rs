@@ -6,7 +6,7 @@
 //! Ported from GPL-3.0 upstream `TakeruF/androp` (`lyra_session.py`, `lyra_receiver.py`).
 
 use crate::protocol::lyra::control::{
-    Control, PbMap, PbVal, envelope, pb_bytes, pb_fields, pb_message, pb_u64, unpack,
+    Control, PbMap, PbVal, envelope, norm_pb_u32, pb_bytes, pb_fields, pb_message, pb_u64, unpack,
 };
 use tracing::{info, warn};
 use aes_gcm::aead::Aead;
@@ -169,8 +169,10 @@ impl Session {
         if family != 17 {
             bail!("expected_logical");
         }
-        let peer = pb_u64(&outer, 1).ok_or_else(|| anyhow::anyhow!("remote_id"))?;
-        if peer == 0 || peer > 0xffff_ffff {
+        let peer = pb_u64(&outer, 1)
+            .and_then(norm_pb_u32)
+            .ok_or_else(|| anyhow::anyhow!("remote_id"))?;
+        if peer == 0 {
             bail!("remote_id");
         }
         if let Some(prev) = self.remote
@@ -301,15 +303,17 @@ impl ReceiverSession {
         }
         if self.remote.is_none() {
             let remote = pb_u64(&outer, 1).ok_or_else(|| anyhow::anyhow!("logical_id"))?;
-            let conn = pb_u64(&outer, 3).ok_or_else(|| anyhow::anyhow!("logical_id"))?;
-            if !(1..=255).contains(&remote) || conn == 0 || conn > 0xffff_ffff || pb_u64(&outer, 2).unwrap_or(0) != 0 {
+            let conn = pb_u64(&outer, 3)
+                .and_then(norm_pb_u32)
+                .ok_or_else(|| anyhow::anyhow!("logical_id"))?;
+            if !(1..=255).contains(&remote) || conn == 0 || pb_u64(&outer, 2).unwrap_or(0) != 0 {
                 bail!("logical_id");
             }
             self.remote = Some(remote);
             self.connection = conn;
         } else if pb_u64(&outer, 1) != self.remote
             || pb_u64(&outer, 2) != Some(1)
-            || pb_u64(&outer, 3) != Some(self.connection)
+            || pb_u64(&outer, 3).and_then(norm_pb_u32) != Some(self.connection)
         {
             bail!("logical_changed");
         }
