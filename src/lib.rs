@@ -9,6 +9,7 @@ pub mod doctor;
 pub mod firewall;
 pub mod fs_safe;
 pub mod ipc;
+pub mod logging;
 pub mod net;
 pub mod protocol;
 pub mod tray;

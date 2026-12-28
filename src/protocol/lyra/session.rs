@@ -8,6 +8,7 @@
 use crate::protocol::lyra::control::{
     Control, PbMap, PbVal, envelope, pb_bytes, pb_fields, pb_message, pb_u64, unpack,
 };
+use tracing::{info, warn};
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use anyhow::{Result, bail};
@@ -401,10 +402,63 @@ impl ReceiverSession {
         if pb_bytes(&req, 2) != Some(service.as_slice()) || pb_u64(&req, 4) != Some(EVERYONE) {
             bail!("service_mismatch");
         }
-        if let Some(id_bytes) = pb_bytes(&req, 3)
-            && let Ok(id_map) = pb_fields(id_bytes)
-        {
-            self.inline_port = pb_bytes(&id_map, 10).map(|b| b.to_vec());
+/// Tolerantly scan a protobuf message for a length-delimited field `target_tag`,
+/// even if other tags in the message repeat (e.g. HyperOS identity capability lists).
+fn extract_pb_bytes_field(data: &[u8], target_tag: u32) -> Option<Vec<u8>> {
+    fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+        let mut val = 0u64;
+        for shift in (0..64).step_by(7) {
+            let b = *buf.get(*pos)?;
+            *pos += 1;
+            if shift == 63 && b > 1 {
+                return None;
+            }
+            val |= ((b & 0x7F) as u64) << shift;
+            if b < 128 {
+                return Some(val);
+            }
+        }
+        None
+    }
+    let mut pos = 0;
+    while pos < data.len() {
+        let key = read_varint(data, &mut pos)?;
+        let tag = (key >> 3) as u32;
+        let wire = (key & 7) as u8;
+        match wire {
+            0 => {
+                read_varint(data, &mut pos)?;
+            }
+            1 => pos = pos.checked_add(8)?,
+            5 => pos = pos.checked_add(4)?,
+            2 => {
+                let len = read_varint(data, &mut pos)? as usize;
+                let end = pos.checked_add(len)?;
+                if end > data.len() {
+                    return None;
+                }
+                if tag == target_tag {
+                    return Some(data[pos..end].to_vec());
+                }
+                pos = end;
+            }
+            _ => return None,
+        }
+        if pos > data.len() {
+            return None;
+        }
+    }
+    None
+}
+
+        if let Some(id_bytes) = pb_bytes(&req, 3) {
+            self.inline_port = match pb_fields(id_bytes) {
+                Ok(id_map) => pb_bytes(&id_map, 10).map(|b| b.to_vec()),
+                Err(err) => {
+                    warn!("[小米互传] identity protobuf 含重复/扩展字段 ({err})，启用容错扫描提取 tag 10");
+                    extract_pb_bytes_field(id_bytes, 10)
+                }
+            };
         }
         let our_id = pb_message(&[
             (1, PbVal::Int(2)),
@@ -418,6 +472,12 @@ impl ReceiverSession {
         if pb_u64(&ack, 1).unwrap_or(0) != 0 {
             bail!("ack_failed");
         }
+        info!(
+            "[小米互传] 握手完成 medium={medium} remote={:?} conn={} has_inline_port={}",
+            self.remote,
+            self.connection,
+            self.inline_port.is_some()
+        );
         Ok(())
     }
 }

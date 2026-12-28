@@ -267,17 +267,28 @@
         </div>
 
         <div class="card">
-          <div class="card-title">开源地址与问题反馈</div>
+          <div class="card-title">关于作者</div>
+          <div class="list-sub" style="line-height:1.7">
+            <b>作者：XuLuzhang</b>（<a href="mailto:xhw1251@gmail.com" style="color:var(--accent);text-decoration:none">xhw1251@gmail.com</a>）<br/>
+            热爱 Linux 桌面与跨端互联体验的开源开发者，专注打磨国产桌面系统（银河麒麟、统信 UOS 等）与 Ubuntu 等主流 Linux 发行版的原生局域网文件互传工具，让华为、小米等手机无需安装任何 App 即可高速互联。
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">诊断日志、开源地址与问题反馈</div>
           <div class="list-sub" style="margin-bottom:12px">
-            遇到 Bug 或功能建议？欢迎发邮件至 <b>xhw1251@gmail.com</b> 或在 GitHub 提交 Issue。
+            后台日志自动保存在本机（不含私钥与敏感凭证）。遇到传输异常或 Bug 时，可一键导出诊断日志并随邮件发送至 <b>xhw1251@gmail.com</b> 精准定位问题。
           </div>
           <div class="about-links">
+            <button class="btn btn-primary btn-sm" id="btn-mail-feedback">带日志发邮件反馈</button>
+            <button class="btn btn-secondary btn-sm" id="btn-export-logs">导出诊断日志</button>
+            <button class="btn btn-secondary btn-sm" id="btn-copy-logs">复制日志摘要</button>
             <button class="btn btn-secondary btn-sm" id="btn-open-github">GitHub 主页</button>
             <button class="btn btn-secondary btn-sm" id="btn-open-mirror" disabled title="国内镜像注册完成后启用">国内镜像（即将上线）</button>
             <button class="btn btn-secondary btn-sm" id="btn-open-issues">提交 GitHub Issue</button>
-            <button class="btn btn-primary btn-sm" id="btn-mail-feedback">发送邮件反馈</button>
             <button class="btn btn-ghost btn-sm" id="btn-copy-email">复制邮箱</button>
           </div>
+          <div id="log-export-result" class="update-box hidden"></div>
         </div>
       </section>
     </main>

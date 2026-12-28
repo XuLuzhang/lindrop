@@ -395,10 +395,11 @@ async fn handle_rpc_request(
                     ))
                 }
                 Err(e) => {
+                    error!("[发送失败] {}: {e:#}", target_peer.name);
                     notifier
-                        .notify_simple("LinDrop 发送失败", &format!("{}: {e}", target_peer.name), "dialog-error")
+                        .notify_simple("LinDrop 发送失败", &format!("{}: {e:#}", target_peer.name), "dialog-error")
                         .await;
-                    RpcResponse::err(format!("发送失败: {e}"))
+                    RpcResponse::err(format!("发送失败: {e:#}"))
                 }
             }
         }
@@ -616,9 +617,9 @@ async fn handle_incoming_huawei_tcp(
         }
         Ok(_) => info!("[传输结束] 已拒绝来自 {peer_name} 的传输"),
         Err(e) => {
-            error!("[接收失败] {peer_name}: {e}");
+            error!("[接收失败] {peer_name}: {e:#}");
             notifier
-                .notify_simple("LinDrop 接收失败", &format!("{peer_name}: {e}"), "dialog-error")
+                .notify_simple("LinDrop 接收失败", &format!("{peer_name}: {e:#}"), "dialog-error")
                 .await;
         }
     }
@@ -724,9 +725,9 @@ async fn handle_incoming_lyra_udp(
         }
         Ok(res) => info!("[小米互传结束] 已拒绝来自 {} 的传输", res.peer_label),
         Err(e) => {
-            error!("[小米互传接收失败] {peer}: {e}");
+            error!("[小米互传接收失败] {peer}: {e:#}");
             notifier
-                .notify_simple("LinDrop 小米互传接收失败", &format!("{e}"), "dialog-error")
+                .notify_simple("LinDrop 小米互传接收失败", &format!("{e:#}"), "dialog-error")
                 .await;
         }
     }
@@ -800,6 +801,7 @@ pub async fn run_daemon(
     info!("保存目录 : {}", cfg.destination_path().display());
     info!("确认方式 : {}", cfg.confirm_mode.as_str());
     info!("控制接口 : {}", sp.display());
+    info!("诊断日志 : {}", crate::logging::log_file_path().display());
 
     let (tray_tx, mut tray_rx) = tokio::sync::mpsc::unbounded_channel();
     let tray = Arc::new(

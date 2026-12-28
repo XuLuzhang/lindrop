@@ -512,22 +512,57 @@
   $("btn-open-issues").addEventListener("click", () => {
     api("/api/open-url", "POST", { url: "https://github.com/XuLuzhang/lindrop/issues/new" });
   });
-  $("btn-mail-feedback").addEventListener("click", () => {
-    const ver = snap?.app_version || "0.1.0";
-    const subj = encodeURIComponent(`LinDrop v${ver} 问题反馈`);
-    const body = encodeURIComponent(`版本：v${ver}\n系统环境：（Ubuntu / 银河麒麟等）\n问题描述：\n`);
-    api("/api/open-url", "POST", { url: `mailto:xhw1251@gmail.com?subject=${subj}&body=${body}` });
-    showToast("正在打开邮件客户端（邮箱：xhw1251@gmail.com）", true);
-  });
-  $("btn-copy-email").addEventListener("click", async () => {
-    const email = "xhw1251@gmail.com";
+  async function copyText(txt) {
     try {
-      await navigator.clipboard.writeText(email);
+      await navigator.clipboard.writeText(txt);
     } catch {
       const ta = document.createElement("textarea");
-      ta.value = email; document.body.appendChild(ta); ta.select();
+      ta.value = txt; document.body.appendChild(ta); ta.select();
       document.execCommand("copy"); document.body.removeChild(ta);
     }
+  }
+
+  $("btn-export-logs").addEventListener("click", async () => {
+    const r = await api("/api/logs/export", "POST");
+    const box = $("log-export-result");
+    box.classList.remove("hidden");
+    if (r.ok) {
+      box.innerHTML = `已保存诊断日志并定位文件：<code>${esc(r.path)}</code>（可直接作为邮件附件发送）`;
+      showToast("诊断日志已导出并定位", true);
+    } else {
+      box.innerHTML = `<span style="color:var(--red)">${esc(r.error || "导出失败")}</span>`;
+      showToast(r.error || "导出失败", false);
+    }
+  });
+  $("btn-copy-logs").addEventListener("click", async () => {
+    const r = await api("/api/logs/summary");
+    if (r.ok && r.report) {
+      await copyText(r.report);
+      showToast("已复制最近诊断日志到剪贴板", true);
+    } else {
+      showToast(r.error || "读取日志失败", false);
+    }
+  });
+  $("btn-mail-feedback").addEventListener("click", async () => {
+    const ver = snap?.app_version || "0.1.0";
+    const exp = await api("/api/logs/export", "POST");
+    const box = $("log-export-result");
+    let logTail = "";
+    if (exp.ok) {
+      box.classList.remove("hidden");
+      box.innerHTML = `完整日志已保存至 <code>${esc(exp.path)}</code>，请将其作为附件随邮件发给作者（正文已自动附带日志摘要）。`;
+      const raw = String(exp.report || "");
+      logTail = raw.length > 1400 ? raw.slice(-1400) : raw;
+    }
+    const subj = encodeURIComponent(`LinDrop v${ver} 问题反馈（附诊断日志）`);
+    const body = encodeURIComponent(
+      `版本：v${ver}\n问题描述：\n（请简单描述操作步骤与手机型号）\n\n完整日志文件：${exp.path || "见导出目录"}\n\n--- 最近诊断日志摘要 ---\n${logTail}\n`
+    );
+    api("/api/open-url", "POST", { url: `mailto:xhw1251@gmail.com?subject=${subj}&body=${body}` });
+    showToast("已导出完整诊断日志并打开邮件客户端（xhw1251@gmail.com）", true);
+  });
+  $("btn-copy-email").addEventListener("click", async () => {
+    await copyText("xhw1251@gmail.com");
     showToast("已复制反馈邮箱：xhw1251@gmail.com", true);
   });
   $("btn-check-update").addEventListener("click", async () => {

@@ -19,6 +19,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::net::UdpSocket;
+use tracing::{info, warn};
 
 pub type ExpressRow = BTreeMap<u16, (u16, Vec<u8>)>;
 
@@ -203,26 +204,37 @@ pub async fn read_block<R: AsyncRead + Unpin>(
 }
 
 fn port_parameters(info: &PbMap, connection: u64, inline: Option<&[u8]>) -> Result<([u8; 32], u64)> {
-    let key_slice = pb_bytes(info, 4).ok_or_else(|| anyhow::anyhow!("port_key_length"))?;
-    let key: [u8; 32] = key_slice.try_into().map_err(|_| anyhow::anyhow!("port_key_length"))?;
-    let request = pb_u64(info, 1).ok_or_else(|| anyhow::anyhow!("port_request_id"))?;
-    if request == 0 || pb_u64(info, 2).unwrap_or(1) != 1 {
-        bail!("port_version");
+    let key_slice = pb_bytes(info, 4).ok_or_else(|| anyhow::anyhow!("port_key_missing (tags={:?})", info.keys().collect::<Vec<_>>()))?;
+    let key: [u8; 32] = key_slice
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("port_key_length (len={})", key_slice.len()))?;
+    let request = pb_u64(info, 1).ok_or_else(|| anyhow::anyhow!("port_request_id_missing"))?;
+    let ver = pb_u64(info, 2).unwrap_or(1);
+    if request == 0 || ver != 1 {
+        bail!("port_version (req={request}, ver={ver})");
     }
-    if pb_u64(info, 3).unwrap_or(connection) != connection {
-        let raw_inline = inline.ok_or_else(|| anyhow::anyhow!("port_session"))?;
+    let info_conn = pb_u64(info, 3);
+    if info_conn.unwrap_or(connection) != connection {
+        let raw_inline = inline.ok_or_else(|| {
+            anyhow::anyhow!(
+                "port_session (conn={connection}, info_conn={info_conn:?}, inline=none)"
+            )
+        })?;
         if raw_inline.is_empty() || raw_inline.len() > 96 {
-            bail!("port_session");
+            bail!("port_session_len (len={})", raw_inline.len());
         }
         let announced = pb_fields(raw_inline)?;
-        let info_conn = pb_u64(info, 3);
         if pb_u64(&announced, 2).unwrap_or(1) != 1
             || pb_u64(&announced, 3) != info_conn
             || info_conn.is_none()
             || pb_u64(&announced, 1) != Some(request)
             || pb_bytes(&announced, 4) != Some(key_slice)
         {
-            bail!("port_conflict");
+            bail!(
+                "port_conflict (conn={connection}, info_conn={info_conn:?}, ann_conn={:?}, ann_req={:?}, req={request})",
+                pb_u64(&announced, 3),
+                pb_u64(&announced, 1)
+            );
         }
     }
     Ok((key, request))
@@ -246,22 +258,52 @@ impl Lane {
         let sess_key = session.key.ok_or_else(|| anyhow::anyhow!("missing_session_key"))?;
         let remote = session.remote.ok_or_else(|| anyhow::anyhow!("missing_remote"))? as u8;
         let packet = session.control.read(Duration::from_secs(6)).await?;
-        if packet.len() < 50 || packet[0..2] != [0x29, 0x04] || packet[4..6] != [1, 1] {
-            bail!("port_packet");
+        let hdr_preview = &packet[..packet.len().min(16)];
+        if packet.len() < 40
+            || packet[0..2] != [0x29, 0x04]
+            || packet[4] != 1
+            || (packet[5] != 0 && packet[5] != 1)
+        {
+            bail!("port_packet (len={}, hdr={hdr_preview:02x?})", packet.len());
         }
-        let data = aes256_gcm_decrypt(&sess_key, &packet[6..])?;
+        let encrypted_port = packet[5] == 1;
+        let inline_key: Option<[u8; 32]> = session
+            .inline_port
+            .as_deref()
+            .and_then(|raw| pb_fields(raw).ok())
+            .and_then(|m| pb_bytes(&m, 4).and_then(|b| b.try_into().ok()));
+
+        let data = if encrypted_port {
+            aes256_gcm_decrypt(&sess_key, &packet[6..])?
+        } else {
+            if packet.len() < 22
+                || packet[6..10] != [0x10, 0x00, 0x02, 0x10]
+                || u16::from_be_bytes([packet[10], packet[11]]) as usize != packet.len() - 6
+            {
+                bail!("port_plain_header (len={}, hdr={hdr_preview:02x?})", packet.len());
+            }
+            packet[6..].to_vec()
+        };
+        let mode_name = if encrypted_port { "encrypted(flag=1)" } else { "inline_auth_plain(flag=0)" };
+        info!("[小米互传] 通道请求解码成功 mode={mode_name} data_len={}", data.len());
+
+        let data_hdr = &data[..data.len().min(6)];
         if data.len() < 16
             || data[0..4] != [0x10, 0x00, 0x02, 0x10]
             || u16::from_be_bytes([data[4], data[5]]) as usize != data.len()
         {
-            bail!("port_request");
+            bail!("port_request (mode={mode_name}, len={}, hdr={data_hdr:02x?})", data.len());
         }
         let info = pb_fields(&data[16..])?;
         let (lane_key, req_id) = port_parameters(&info, session.connection, session.inline_port.as_deref())?;
+        if !encrypted_port && inline_key.as_ref() != Some(&lane_key) {
+            bail!("unauthenticated_plain_port");
+        }
         self.key = lane_key;
 
         let token = (rand::random::<u32>() % 0x3fff_ffff) + 1;
         let lane_port = self.control.sock.local_addr()?.port() as u64;
+        info!("[小米互传] 收到通道请求 req_id={req_id} mode={mode_name}，已分配次级 UDP 端口 {lane_port}");
         let reply = pb_message(&[
             (1, PbVal::Int(req_id)),
             (2, PbVal::Int(token as u64)),
@@ -276,14 +318,18 @@ impl Lane {
         frame[4..6].copy_from_slice(&((16 + reply.len()) as u16).to_be_bytes());
         frame[16..].copy_from_slice(&reply);
 
-        let sealed = aes256_gcm_encrypt(&sess_key, &frame)?;
-        let mut pkt = Vec::with_capacity(6 + sealed.len());
+        let reply_body = if encrypted_port {
+            aes256_gcm_encrypt(&sess_key, &frame)?
+        } else {
+            frame
+        };
+        let mut pkt = Vec::with_capacity(6 + reply_body.len());
         pkt.push(41);
         pkt.push(4);
-        pkt.extend_from_slice(&((sealed.len() + 6) as u16).to_be_bytes());
+        pkt.extend_from_slice(&((reply_body.len() + 6) as u16).to_be_bytes());
         pkt.push(remote);
-        pkt.push(1);
-        pkt.extend_from_slice(&sealed);
+        pkt.push(u8::from(encrypted_port));
+        pkt.extend_from_slice(&reply_body);
         session.control.write(&pkt).await?;
 
         let peer_ip = match session.control.sock.peer_addr()? {
@@ -291,36 +337,53 @@ impl Lane {
             other => other.ip(),
         };
         let mut buf = vec![0u8; 65535];
+        let mut main_buf = vec![0u8; 4096];
+        let mut retransmit = tokio::time::interval(Duration::from_millis(350));
         tokio::time::timeout(Duration::from_secs(6), async {
             loop {
-                let (n, addr) = self.control.sock.recv_from(&mut buf).await?;
-                if addr.ip() != peer_ip || addr.port() < 1024 || n < KCP_HEADER_LEN {
-                    continue;
+                tokio::select! {
+                    _ = retransmit.tick() => {
+                        let _ = session.control.flush().await;
+                    }
+                    Ok(mn) = session.control.sock.recv(&mut main_buf) => {
+                        let _ = session.control.input(&main_buf[..mn]).await;
+                    }
+                    res = self.control.sock.recv_from(&mut buf) => {
+                        let (n, addr) = res?;
+                        if addr.ip() != peer_ip || addr.port() < 1024 || n < KCP_HEADER_LEN {
+                            warn!("[小米互传] 次级端口忽略非预期包 from={addr} len={n}");
+                            continue;
+                        }
+                        let Ok(hdr) = KcpHeader::unpack(&buf[..n]) else {
+                            continue;
+                        };
+                        let size = hdr.len as usize;
+                        if (hdr.conv, hdr.cmd, hdr.frag, hdr.sn, hdr.una) != (CONVERSATION, KCP_PUSH, 0, 0, 0)
+                            || size > 256
+                            || KCP_HEADER_LEN + size > n
+                        {
+                            warn!("[小米互传] 次级端口忽略非初始 KCP 包 from={addr} cmd={} sn={} len={size}", hdr.cmd, hdr.sn);
+                            continue;
+                        }
+                        let Ok(row) = parse_express(&buf[KCP_HEADER_LEN..KCP_HEADER_LEN + size], 0) else {
+                            warn!("[小米互传] 次级端口 Express 令牌解析失败 from={addr} len={size}");
+                            continue;
+                        };
+                        if val_u32(&row, 0).ok() != Some(token) {
+                            warn!("[小米互传] 次级端口令牌不匹配 from={addr}");
+                            continue;
+                        }
+                        self.control.sock.connect(addr).await?;
+                        self.control.input(&buf[..n]).await?;
+                        self.control.drain_buffer(size);
+                        info!("[小米互传] 次级通道握手成功 peer={addr}");
+                        return Ok::<(), anyhow::Error>(());
+                    }
                 }
-                let Ok(hdr) = KcpHeader::unpack(&buf[..n]) else {
-                    continue;
-                };
-                let size = hdr.len as usize;
-                if (hdr.conv, hdr.cmd, hdr.frag, hdr.sn, hdr.una) != (CONVERSATION, KCP_PUSH, 0, 0, 0)
-                    || size > 256
-                    || KCP_HEADER_LEN + size > n
-                {
-                    continue;
-                }
-                let Ok(row) = parse_express(&buf[KCP_HEADER_LEN..KCP_HEADER_LEN + size], 0) else {
-                    continue;
-                };
-                if val_u32(&row, 0).ok() != Some(token) {
-                    continue;
-                }
-                self.control.sock.connect(addr).await?;
-                self.control.input(&buf[..n]).await?;
-                self.control.drain_buffer(size);
-                return Ok::<(), anyhow::Error>(());
             }
         })
         .await
-        .map_err(|_| anyhow::anyhow!("lane_associate_timeout"))??;
+        .map_err(|_| anyhow::anyhow!("lane_associate_timeout (lane_port={lane_port}, peer={peer_ip})"))??;
 
         self.control
             .write(&choice(4, &[number(0, token), number(1, 0xff00)]))

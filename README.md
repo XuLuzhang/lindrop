@@ -90,13 +90,18 @@ lindrop stop               # 停止后台服务
 ## 路线图与文档
 
 - [x] **Milestone 0 & 1**：Rust 核心底座、华为分享双向收发、D-Bus 通知、系统托盘、双 ABI 原生窗口、银河麒麟防火墙适配与安全审计
-- [ ] **Milestone 2**：小米互传（HyperOS / Lyra mDNS + UDP）
+- [x] **Milestone 2**：小米互传（HyperOS / MIUI Lyra 纯 Rust mDNS + KCP + P-256 ECDH + AES-GCM Express 双向收发）
 - [ ] **Milestone 3**：OPPO / vivo 互传联盟（BlueZ BLE 扫描与 GATT 广播）
 - [ ] **Milestone 4**：ARM64（飞腾/鲲鹏）与 LoongArch64 自动 Release 构建
 
 详细文档见：[VISION.md](docs/VISION.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [PROTOCOLS.md](docs/PROTOCOLS.md) · [ROADMAP.md](docs/ROADMAP.md)
 
-## 问题反馈与致谢
+## 关于作者
 
-- **Bug / 建议反馈**：欢迎提交 [GitHub Issue](https://github.com/XuLuzhang/lindrop/issues) 或发邮件至 **xhw1251@gmail.com**。
-- **许可证与致谢**：本项目中的华为分享局域网协议实现参考并移植自 GPL-3.0 开源项目 [TakeruF/androp](https://github.com/TakeruF/androp)，严格遵循 **GPL-3.0-only** 开源协议（详见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)）。本项目为第三方互操作实现，与华为、小米、OPPO、vivo 或 Apple 官方无任何隶属关系。
+- **作者**：**XuLuzhang**（GitHub: [@XuLuzhang](https://github.com/XuLuzhang) · 邮箱：`xhw1251@gmail.com`）
+- **简介**：热爱 Linux 桌面与跨端互联体验的开源开发者，致力于为国产桌面系统（银河麒麟、统信 UOS 等）与 Ubuntu 等主流 Linux 发行版打造轻量化、零手机端安装的原生局域网文件互传工具。
+
+## 诊断日志、问题反馈与致谢
+
+- **精准定位 Bug**：后台守护进程自动将脱敏运行日志轮转保存在 `~/.local/share/lindrop/logs/lindrop.log`；在控制面板「使用与关于」中点击 **「带日志发邮件反馈」** 或 **「导出诊断日志」**，即可一键生成完整环境与日志报告并随邮件发送至 **xhw1251@gmail.com**，或提交 [GitHub Issue](https://github.com/XuLuzhang/lindrop/issues)。
+- **许可证与致谢**：本项目中的华为分享与小米互传局域网协议实现参考并移植自 GPL-3.0 开源项目 [TakeruF/androp](https://github.com/TakeruF/androp)，严格遵循 **GPL-3.0-only** 开源协议（详见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)）。本项目为第三方互操作实现，与华为、小米、OPPO、vivo 或 Apple 官方无任何隶属关系。

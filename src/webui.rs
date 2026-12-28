@@ -396,6 +396,36 @@ async fn handle_api(method: &str, path: &str, body: &[u8]) -> Value {
         ("GET", "/api/check-update") => tokio::task::spawn_blocking(check_latest_release)
             .await
             .unwrap_or_else(|e| json!({ "ok": false, "error": format!("检查更新失败: {e}") })),
+        ("GET", "/api/logs/summary") => tokio::task::spawn_blocking(|| {
+            json!({
+                "ok": true,
+                "log_path": crate::logging::log_file_path().to_string_lossy(),
+                "report": crate::logging::build_diagnostic_report(80),
+            })
+        })
+        .await
+        .unwrap_or_else(|e| json!({ "ok": false, "error": format!("读取日志失败: {e}") })),
+        ("POST", "/api/logs/export") => tokio::task::spawn_blocking(|| {
+            match crate::logging::export_diagnostic_file() {
+                Ok(path) => {
+                    let path_str = path.to_string_lossy().into_owned();
+                    let parent = path
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    reveal_paths(&[path_str.clone()], &parent);
+                    json!({
+                        "ok": true,
+                        "path": path_str,
+                        "report": crate::logging::build_diagnostic_report(60),
+                        "message": format!("诊断日志已保存至 {}", path.display()),
+                    })
+                }
+                Err(e) => json!({ "ok": false, "error": format!("导出诊断日志失败: {e}") }),
+            }
+        })
+        .await
+        .unwrap_or_else(|e| json!({ "ok": false, "error": format!("导出日志失败: {e}") })),
         ("POST", "/api/open-url") => {
             let Ok(inp) = serde_json::from_slice::<OpenUrlInput>(body) else {
                 return json!({ "ok": false, "error": "缺少链接参数" });
