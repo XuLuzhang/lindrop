@@ -12,6 +12,12 @@
 
 ## 界面预览
 
+### 银河麒麟桌面操作系统 V10 SP1（UKUI 原生独立窗口 + 系统托盘实景）
+
+![银河麒麟 V10 SP1 实景运行图](docs/images/kylinos-desktop.jpg)
+
+### 核心功能界面
+
 | 传输与发送（支持一键拉黑陌生设备） | 信任白名单与黑名单管理 |
 | :---: | :---: |
 | ![传输与发送](docs/images/ui-transfer.png) | ![信任与黑名单](docs/images/ui-trust-blacklist.png) |
