@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="lindrop-token" content="__LINDROP_TOKEN__" />
+  <title>LinDrop 灵传 — 局域网互传</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg viewBox="0 0 128 128">
+            <defs>
+              <linearGradient id="ldBg" x1="10%" y1="0%" x2="90%" y2="100%">
+                <stop offset="0%" stop-color="#0EA5E9"/>
+                <stop offset="52%" stop-color="#2563EB"/>
+                <stop offset="100%" stop-color="#3730A3"/>
+              </linearGradient>
+            </defs>
+            <rect x="0" y="0" width="128" height="128" rx="30" fill="url(#ldBg)"/>
+            <path d="M 33 95 A 44 44 0 1 1 95 95" fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" opacity="0.24"/>
+            <path d="M 43 85 A 30 30 0 1 1 85 85" fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round" opacity="0.4"/>
+            <path d="M 96 34 L 29 59 L 55 70 Z" fill="#FFFFFF"/>
+            <path d="M 96 34 L 63 76 L 80 94 Z" fill="#F1F5F9"/>
+            <path d="M 96 34 L 55 70 L 59 87 L 63 76 Z" fill="#BAE6FD"/>
+            <path d="M 59 87 L 69 82 L 63 76 Z" fill="#38BDF8"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-name">LinDrop</div>
+          <div class="brand-sub">灵传 · Linux 互传</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item active" data-tab="transfer">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M7 17L17 7M17 7H8M17 7V16"/></svg>
+          <span>传输与发送</span>
+          <span class="badge" id="nav-peer-count">0</span>
+        </button>
+        <button class="nav-item" data-tab="trust">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          <span>受信任手机</span>
+          <span class="badge" id="nav-trust-count">0</span>
+        </button>
+        <button class="nav-item" data-tab="history">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+          <span>传输历史</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="status-pill" id="daemon-pill">
+          <span class="dot" id="daemon-dot"></span>
+          <span id="daemon-text">正在连接...</span>
+        </div>
+        <div class="net-meta" id="net-meta">--</div>
+        <button class="btn btn-sm btn-primary hidden" id="btn-start-daemon">启动后台服务</button>
+        <div class="footer-actions">
+          <button class="nav-item" data-tab="settings">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+            <span>设置</span>
+          </button>
+          <button class="nav-item nav-danger" id="btn-stop-daemon">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/><line x1="12" y1="2" x2="12" y2="12"/></svg>
+            <span id="btn-stop-label">退出服务</span>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="content">
+      <section class="page active" id="page-transfer">
+        <div class="page-head">
+          <div>
+            <h1>传输与发送</h1>
+            <p>手机打开「华为分享」即可直接发现本机并收发文件</p>
+          </div>
+          <button class="btn btn-ghost" id="btn-refresh">刷新设备</button>
+        </div>
+
+        <div class="alert-card hidden" id="fw-alert">
+          <div class="alert-head">
+            <div>
+              <div class="alert-title" id="fw-title">检测到系统防火墙可能拦截手机传输</div>
+              <div class="alert-sub" id="fw-summary"></div>
+            </div>
+            <div class="actions">
+              <button class="btn btn-primary btn-sm" id="btn-fw-fix">一键自动放行</button>
+              <button class="btn btn-ghost btn-sm" id="btn-fw-dismiss">已手动放行</button>
+            </div>
+          </div>
+          <pre class="alert-cmds hidden" id="fw-cmds"></pre>
+        </div>
+
+        <div class="card">
+          <div class="card-title">附近发现的设备</div>
+          <div class="peer-grid" id="peer-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">发送文件到手机</div>
+            <div class="actions">
+              <button class="btn btn-ghost btn-sm hidden" id="btn-clear-files">清空</button>
+              <button class="btn btn-secondary btn-sm" id="btn-pick-files">选择文件...</button>
+            </div>
+          </div>
+          <div class="drop-empty" id="drop-empty">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+            <div>点击右上角「选择文件...」添加待发送文件</div>
+            <div class="hint">单文件、多文件均支持，走局域网加密直传</div>
+          </div>
+          <div class="file-list hidden" id="file-list"></div>
+          <div class="send-bar hidden" id="send-bar">
+            <span class="send-target" id="send-target-label">未选择目标设备</span>
+            <button class="btn btn-primary" id="btn-send-now">立即发送</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="page" id="page-trust">
+        <div class="page-head">
+          <div>
+            <h1>受信任手机</h1>
+            <p>基于 RSA 公钥指纹校验，信任后的手机发文件无需每次点击确认</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">最近接收来源</div>
+          <div id="last-sender-box"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">已信任白名单</div>
+          <div id="trusted-list"></div>
+        </div>
+      </section>
+
+      <section class="page" id="page-settings">
+        <div class="page-head">
+          <div>
+            <h1>设置</h1>
+            <p>修改后立即热生效，无需重启后台服务</p>
+          </div>
+        </div>
+
+        <div class="card form-card">
+          <div class="form-row">
+            <label for="cfg-name">电脑显示名称</label>
+            <input id="cfg-name" type="text" placeholder="例如 Ubuntu-PC" />
+          </div>
+
+          <div class="form-row">
+            <label for="cfg-dest">默认保存目录</label>
+            <div class="input-group">
+              <input id="cfg-dest" type="text" />
+              <button class="btn btn-secondary" id="btn-pick-folder">浏览...</button>
+              <button class="btn btn-ghost" id="btn-open-dest">打开</button>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label>接收确认方式</label>
+            <div class="segmented" id="cfg-confirm-group">
+              <button type="button" class="seg-btn active" data-val="notify">顶部通知按钮</button>
+              <button type="button" class="seg-btn" data-val="dialog">弹窗确认</button>
+              <button type="button" class="seg-btn" data-val="auto">全部自动接收</button>
+            </div>
+          </div>
+
+          <div class="form-row">
+            <label for="cfg-iface">物理局域网网卡</label>
+            <select id="cfg-iface">
+              <option value="">自动选择物理网卡</option>
+            </select>
+          </div>
+
+          <div class="divider"></div>
+
+          <label class="toggle-row">
+            <div>
+              <div class="toggle-title">受信任手机免确认自动秒收</div>
+              <div class="toggle-sub">白名单内的华为手机发来文件时直接落盘并发完成通知</div>
+            </div>
+            <input type="checkbox" id="cfg-auto-trusted" class="switch" />
+          </label>
+
+          <label class="toggle-row">
+            <div>
+              <div class="toggle-title">仅允许受信任手机发送</div>
+              <div class="toggle-sub">开启后自动拒绝未在白名单中的陌生设备请求</div>
+            </div>
+            <input type="checkbox" id="cfg-trusted-only" class="switch" />
+          </label>
+
+          <label class="toggle-row">
+            <div>
+              <div class="toggle-title">开机自动启动后台服务</div>
+              <div class="toggle-sub">登录桌面时自动启动 LinDrop 守护进程与系统托盘</div>
+            </div>
+            <input type="checkbox" id="cfg-autostart" class="switch" />
+          </label>
+
+          <div class="form-actions">
+            <button class="btn btn-primary" id="btn-save-cfg" disabled>保存并立即生效</button>
+            <button class="btn btn-ghost" id="btn-reset-cfg" disabled>还原</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="page" id="page-history">
+        <div class="page-head">
+          <div>
+            <h1>传输历史</h1>
+            <p>仅保存在本机，点击可直接在文件管理器中高亮选中文件</p>
+          </div>
+          <div class="actions">
+            <button class="btn btn-danger hidden" id="btn-clear-history">清空历史</button>
+            <button class="btn btn-secondary" id="btn-open-dl">打开下载目录</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div id="history-list"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

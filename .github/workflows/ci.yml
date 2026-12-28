@@ -1,0 +1,70 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check JS and shell syntax
+        run: |
+          node --check assets/app.js
+          bash -n packaging/install.sh
+          bash -n packaging/uninstall.sh
+      - name: Run Rust release tests
+        run: cargo test --release
+
+  build-x86_64:
+    needs: test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Build static musl lindrop daemon
+        run: cargo build --release --target x86_64-unknown-linux-musl --bin lindrop
+      - name: Build universal glibc-2.30 dual-ABI lindrop-app (in Ubuntu 20.04)
+        run: |
+          docker run --rm \
+            -v "$HOME/.rustup:/root/.rustup:ro" \
+            -v "$HOME/.cargo:/root/.cargo" \
+            -v "$PWD:/src" \
+            -w /src \
+            -e PATH="/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            ubuntu:20.04 bash -lc '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc libc6-dev >/dev/null
+              cargo build --release --target-dir /src/target-glibc231 --bin lindrop-app
+            '
+      - name: Package portable tarball
+        run: |
+          mkdir -p dist/lindrop-linux-x86_64
+          install -m 0755 target/x86_64-unknown-linux-musl/release/lindrop dist/lindrop-linux-x86_64/lindrop
+          install -m 0755 target-glibc231/release/lindrop-app dist/lindrop-linux-x86_64/lindrop-app
+          install -m 0755 packaging/install.sh dist/lindrop-linux-x86_64/install.sh
+          install -m 0755 packaging/uninstall.sh dist/lindrop-linux-x86_64/uninstall.sh
+          install -m 0644 packaging/lindrop.svg dist/lindrop-linux-x86_64/lindrop.svg
+          install -m 0644 packaging/README-KYLIN.txt dist/lindrop-linux-x86_64/README-银河麒麟使用说明.txt
+          install -m 0644 LICENSE dist/lindrop-linux-x86_64/LICENSE
+          install -m 0644 NOTICE.md dist/lindrop-linux-x86_64/NOTICE.md
+          (cd dist && tar -czf lindrop-linux-x86_64.tar.gz lindrop-linux-x86_64 && sha256sum lindrop-linux-x86_64.tar.gz > lindrop-linux-x86_64.tar.gz.sha256)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lindrop-linux-x86_64
+          path: |
+            dist/lindrop-linux-x86_64.tar.gz
+            dist/lindrop-linux-x86_64.tar.gz.sha256
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/lindrop-linux-x86_64.tar.gz
+            dist/lindrop-linux-x86_64.tar.gz.sha256

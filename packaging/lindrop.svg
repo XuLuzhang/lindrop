@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg1" x1="10%" y1="0%" x2="90%" y2="100%">
+      <stop offset="0%" stop-color="#0EA5E9"/>
+      <stop offset="52%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#3730A3"/>
+    </linearGradient>
+    <radialGradient id="gl1" cx="24%" cy="16%" r="65%">
+      <stop offset="0%" stop-color="#7DD3FC" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#1D4ED8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="wTop1" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E0F2FE"/>
+    </linearGradient>
+    <linearGradient id="wMid1" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#BAE6FD"/>
+      <stop offset="100%" stop-color="#7DD3FC"/>
+    </linearGradient>
+    <linearGradient id="wBot1" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+    <filter id="sh1" x="-18%" y="-18%" width="136%" height="136%">
+      <feDropShadow dx="0" dy="5" stdDeviation="4" flood-color="#0F172A" flood-opacity="0.28"/>
+    </filter>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg1)"/>
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#gl1)"/>
+  <!-- AirDrop-inspired concentric arcs radiating softly behind the swift -->
+  <path d="M 33 95 A 44 44 0 1 1 95 95" fill="none" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round" opacity="0.22"/>
+  <path d="M 43 85 A 30 30 0 1 1 85 85" fill="none" stroke="#FFFFFF" stroke-width="5.5" stroke-linecap="round" opacity="0.38"/>
+  <!-- Sculpted 3-facet origami swift -->
+  <g filter="url(#sh1)">
+    <path d="M 96 34 L 29 59 L 55 70 Z" fill="url(#wTop1)"/>
+    <path d="M 96 34 L 63 76 L 80 94 Z" fill="url(#wBot1)"/>
+    <path d="M 96 34 L 55 70 L 59 87 L 63 76 Z" fill="url(#wMid1)"/>
+    <path d="M 59 87 L 69 82 L 63 76 Z" fill="#38BDF8" opacity="0.9"/>
+  </g>
+</svg>

@@ -1,0 +1,54 @@
+[package]
+name = "lindrop"
+version = "0.1.0"
+edition = "2024"
+description = "LinDrop (灵传) — Native Rust Linux LAN file-sharing daemon & dual-ABI WebView app for Huawei Share"
+license = "GPL-3.0-only"
+readme = "README.md"
+
+[lib]
+name = "lindrop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "lindrop"
+path = "src/main.rs"
+
+[[bin]]
+name = "lindrop-app"
+path = "src/bin/lindrop_app.rs"
+
+[dependencies]
+aes-gcm = "0.10"
+anyhow = "1"
+base64 = "0.22"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+if-addrs = "0.13"
+ksni = { version = "0.3", features = ["blocking"] }
+libc = "0.2"
+pkcs8 = { version = "0.10", features = ["pem", "std"] }
+rand = "0.8"
+rsa = { version = "0.9", features = ["sha2", "sha1"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+socket2 = { version = "0.5", features = ["all"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
+uuid = { version = "1", features = ["v4"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
