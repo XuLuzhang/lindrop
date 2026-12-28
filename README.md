@@ -10,6 +10,16 @@
 
 > 已在 **Ubuntu 26.04（GNOME 50 / Wayland）** 与 **银河麒麟桌面操作系统 V10 SP1（UKUI）** 上实机双向验证通过。
 
+## 界面预览
+
+| 传输与发送（支持一键拉黑陌生设备） | 信任白名单与黑名单管理 |
+| :---: | :---: |
+| ![传输与发送](docs/images/ui-transfer.png) | ![信任与黑名单](docs/images/ui-trust-blacklist.png) |
+
+| 偏好设置（热生效 + 开机自启） | 使用说明、更新检查与问题反馈 |
+| :---: | :---: |
+| ![设置](docs/images/ui-settings.png) | ![使用与关于](docs/images/ui-about.png) |
+
 ## 核心特性
 
 - **手机端零安装、无需 Wi-Fi / 蓝牙**：支持鸿蒙 HarmonyOS 5 / 6 / 7 纯局域网协议（CoAP UDP 5684 + RSA-2048 / AES-GCM / DFile），台式机插有线网线即可使用。
@@ -18,7 +28,7 @@
 - **全桌面原生集成**：
   - 原生 D-Bus 顶部通知内联 **【接收 / 拒绝】** 按钮、单图缩略图、点击通知直接在文件管理器中高亮选中文件；
   - 纯 Rust `StatusNotifierItem` 系统托盘图标（兼容 GNOME AppIndicator / 银河麒麟 UKUI / KDE / DDE）；
-  - 受信任手机 RSA 公钥指纹白名单（自动免确认秒收）、传输历史记录与清空、开机自启开关。
+  - 受信任手机 RSA 公钥指纹白名单（自动免确认秒收）、**设备黑名单（屏蔽他人设备不再可见并自动拒收）**、传输历史记录与清空、开机自启开关、应用内检查更新。
 - **傻瓜式防火墙自动检测与一键放行**：自动识别 **银河麒麟防火墙（`kylin-firewall`）**、`firewalld`、`UFW`，安装脚本与控制面板均支持 `pkexec` 图形密码框一键放行局域网规则。
 
 ## 兼容环境
@@ -65,6 +75,7 @@ lindrop status             # 查看运行状态、网卡、端口与最近发送
 lindrop peers              # 列出附近发现的手机/设备
 lindrop send <设备名> <文件...>  # 从命令行发送文件至手机
 lindrop trust list|add-last|remove <目标>
+lindrop block list|add <ID>|remove <目标>
 lindrop history [--clear]  # 查看或清空本机传输历史
 lindrop doctor             # 运行网络、D-Bus 通知与防火墙环境自检
 lindrop stop               # 停止后台服务
@@ -79,6 +90,7 @@ lindrop stop               # 停止后台服务
 
 详细文档见：[VISION.md](docs/VISION.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [PROTOCOLS.md](docs/PROTOCOLS.md) · [ROADMAP.md](docs/ROADMAP.md)
 
-## 致谢与许可证
+## 问题反馈与致谢
 
-本项目中的华为分享局域网协议实现参考并移植自 GPL-3.0 开源项目 [TakeruF/androp](https://github.com/TakeruF/androp)，严格遵循 **GPL-3.0-only** 开源协议（详见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)）。本项目为第三方互操作实现，与华为、小米、OPPO、vivo 或 Apple 官方无任何隶属关系。
+- **Bug / 建议反馈**：欢迎提交 [GitHub Issue](https://github.com/XuLuzhang/lindrop/issues) 或发邮件至 **xhw1251@gmail.com**。
+- **许可证与致谢**：本项目中的华为分享局域网协议实现参考并移植自 GPL-3.0 开源项目 [TakeruF/androp](https://github.com/TakeruF/androp)，严格遵循 **GPL-3.0-only** 开源协议（详见 [LICENSE](LICENSE) 与 [NOTICE.md](NOTICE.md)）。本项目为第三方互操作实现，与华为、小米、OPPO、vivo 或 Apple 官方无任何隶属关系。

@@ -77,6 +77,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: Option<TrustAction>,
     },
+    /// 管理设备黑名单（屏蔽后不再可见且自动拒绝传输）
+    Block {
+        #[command(subcommand)]
+        action: Option<BlockAction>,
+    },
     /// 查看或修改持久化配置
     Config {
         #[command(subcommand)]
@@ -107,6 +112,22 @@ pub enum TrustAction {
     /// 将最近一次发送文件的设备加入白名单
     AddLast,
     /// 移除受信任设备（按名称或指纹前缀）
+    Remove { target: String },
+}
+
+#[derive(Subcommand)]
+pub enum BlockAction {
+    /// 列出黑名单设备
+    List,
+    /// 将指定设备 ID 加入黑名单
+    Add {
+        id: String,
+        #[arg(long, default_value = "")]
+        name: String,
+        #[arg(long, default_value = "Huawei")]
+        brand: String,
+    },
+    /// 将设备移出黑名单（按名称或 ID 前缀）
     Remove { target: String },
 }
 
@@ -277,6 +298,42 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
                     Ok(0)
                 } else {
                     bail!("{}", resp.error.unwrap_or_else(|| "移除失败".into()))
+                }
+            }
+        },
+        Commands::Block { action } => match action.unwrap_or(BlockAction::List) {
+            BlockAction::List => {
+                let devices = match rpc_call(&RpcRequest::BlockList, 3).await {
+                    Ok(r) if r.ok => r.blocked_devices.unwrap_or_default(),
+                    _ => AppConfig::load().blocked_devices,
+                };
+                if devices.is_empty() {
+                    println!("黑名单为空。");
+                } else {
+                    println!("已屏蔽的黑名单设备:");
+                    for (id, d) in devices {
+                        println!("- {} [{}]  添加于 {}", d.name, d.brand, d.added_at);
+                        println!("  ID: {id}");
+                    }
+                }
+                Ok(0)
+            }
+            BlockAction::Add { id, name, brand } => {
+                let resp = rpc_call(&RpcRequest::BlockAdd { id, name, brand }, 5).await?;
+                if resp.ok {
+                    println!("{}", resp.message.unwrap_or_default());
+                    Ok(0)
+                } else {
+                    bail!("{}", resp.error.unwrap_or_else(|| "拉黑失败".into()))
+                }
+            }
+            BlockAction::Remove { target } => {
+                let resp = rpc_call(&RpcRequest::BlockRemove { target }, 5).await?;
+                if resp.ok {
+                    println!("{}", resp.message.unwrap_or_default());
+                    Ok(0)
+                } else {
+                    bail!("{}", resp.error.unwrap_or_else(|| "移出黑名单失败".into()))
                 }
             }
         },

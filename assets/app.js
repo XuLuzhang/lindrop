@@ -99,16 +99,30 @@
       const initials = (p.brand || "H").slice(0, 1).toUpperCase();
       return `<div class="peer-card ${sel}" data-id="${esc(p.id)}">
         <div class="peer-avatar">${esc(initials)}</div>
-        <div style="min-width:0">
+        <div style="min-width:0;flex:1">
           <div class="peer-name">${esc(p.name)}</div>
           <div class="peer-sub">${esc(p.brand)} · ${esc(p.kind)} · ${esc(p.host)}</div>
         </div>
+        <button class="peer-block-btn" title="加入黑名单，不再显示此设备" data-block-id="${esc(p.id)}" data-block-name="${esc(p.name)}" data-block-brand="${esc(p.brand)}">拉黑</button>
       </div>`;
     }).join("");
     box.querySelectorAll(".peer-card").forEach((card) => {
       card.addEventListener("click", () => {
         selectedPeer = card.dataset.id;
         renderPeers();
+      });
+    });
+    box.querySelectorAll("[data-block-id]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const r = await api("/api/block/add", "POST", {
+          id: btn.dataset.blockId,
+          name: btn.dataset.blockName || "",
+          brand: btn.dataset.blockBrand || "Huawei",
+        });
+        showToast(r.message || r.error || "已加入黑名单", !!r.ok);
+        lastPeersSig = ""; lastTrustSig = "";
+        await refresh();
       });
     });
     renderFiles();
@@ -146,8 +160,9 @@
 
   function renderTrust() {
     const trusted = snap?.trusted || {};
+    const blocked = snap?.blocked || {};
     const ls = snap?.last_sender;
-    const sig = JSON.stringify([trusted, ls]);
+    const sig = JSON.stringify([trusted, blocked, ls]);
     if (sig === lastTrustSig) return;
     lastTrustSig = sig;
     const lastBox = $("last-sender-box");
@@ -175,19 +190,41 @@
     const entries = Object.entries(trusted);
     if (!entries.length) {
       listBox.innerHTML = `<div class="empty-hint">当前没有已信任的手机。</div>`;
+    } else {
+      listBox.innerHTML = entries.map(([fp, d]) => `<div class="list-row">
+        <div>
+          <div class="list-title">${esc(d.name)} [${esc(d.brand || "Huawei")}]</div>
+          <div class="list-sub">指纹：${esc(fp.slice(0, 30))}… · 添加于 ${esc(d.added_at)}</div>
+        </div>
+        <button class="btn btn-danger btn-sm" data-untrust="${esc(fp)}">移除信任</button>
+      </div>`).join("");
+      listBox.querySelectorAll("[data-untrust]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const r = await api("/api/trust/remove", "POST", { target: btn.dataset.untrust });
+          showToast(r.message || r.error || "已移除", !!r.ok);
+          await refresh();
+        });
+      });
+    }
+
+    const blockBox = $("blocked-list");
+    const bEntries = Object.entries(blocked);
+    if (!bEntries.length) {
+      blockBox.innerHTML = `<div class="empty-hint">黑名单为空。可在「传输与发送」的附近设备卡片上点击「拉黑」屏蔽他人设备。</div>`;
       return;
     }
-    listBox.innerHTML = entries.map(([fp, d]) => `<div class="list-row">
+    blockBox.innerHTML = bEntries.map(([id, d]) => `<div class="list-row">
       <div>
         <div class="list-title">${esc(d.name)} [${esc(d.brand || "Huawei")}]</div>
-        <div class="list-sub">指纹：${esc(fp.slice(0, 30))}… · 添加于 ${esc(d.added_at)}</div>
+        <div class="list-sub">拉黑于 ${esc(d.added_at)} · ID: ${esc(id.slice(0, 26))}…</div>
       </div>
-      <button class="btn btn-danger btn-sm" data-untrust="${esc(fp)}">移除信任</button>
+      <button class="btn btn-secondary btn-sm" data-unblock="${esc(id)}">移出黑名单</button>
     </div>`).join("");
-    listBox.querySelectorAll("[data-untrust]").forEach((btn) => {
+    blockBox.querySelectorAll("[data-unblock]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        const r = await api("/api/trust/remove", "POST", { target: btn.dataset.untrust });
-        showToast(r.message || r.error || "已移除", !!r.ok);
+        const r = await api("/api/block/remove", "POST", { target: btn.dataset.unblock });
+        showToast(r.message || r.error || "已移出黑名单", !!r.ok);
+        lastPeersSig = ""; lastTrustSig = "";
         await refresh();
       });
     });
@@ -291,6 +328,9 @@
     try {
       snap = await api("/api/snapshot");
       renderSidebar();
+      if (snap?.app_version) {
+        $("about-version-line").textContent = `当前版本：v${snap.app_version} · 点击右上角检查 GitHub 最新版本`;
+      }
       renderFirewall();
       renderPeers();
       renderTrust();
@@ -460,6 +500,56 @@
       savingCfg = false;
       updateSaveButton();
       await refresh();
+    }
+  });
+
+  $("btn-open-github").addEventListener("click", () => {
+    api("/api/open-url", "POST", { url: "https://github.com/XuLuzhang/lindrop" });
+  });
+  $("btn-open-issues").addEventListener("click", () => {
+    api("/api/open-url", "POST", { url: "https://github.com/XuLuzhang/lindrop/issues/new" });
+  });
+  $("btn-mail-feedback").addEventListener("click", () => {
+    const ver = snap?.app_version || "0.1.0";
+    const subj = encodeURIComponent(`LinDrop v${ver} 问题反馈`);
+    const body = encodeURIComponent(`版本：v${ver}\n系统环境：（Ubuntu / 银河麒麟等）\n问题描述：\n`);
+    api("/api/open-url", "POST", { url: `mailto:xhw1251@gmail.com?subject=${subj}&body=${body}` });
+    showToast("正在打开邮件客户端（邮箱：xhw1251@gmail.com）", true);
+  });
+  $("btn-copy-email").addEventListener("click", async () => {
+    const email = "xhw1251@gmail.com";
+    try {
+      await navigator.clipboard.writeText(email);
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = email; document.body.appendChild(ta); ta.select();
+      document.execCommand("copy"); document.body.removeChild(ta);
+    }
+    showToast("已复制反馈邮箱：xhw1251@gmail.com", true);
+  });
+  $("btn-check-update").addEventListener("click", async () => {
+    const btn = $("btn-check-update");
+    const box = $("update-result");
+    btn.disabled = true; btn.textContent = "检查中...";
+    try {
+      const r = await api("/api/check-update");
+      box.classList.remove("hidden");
+      if (!r.ok) {
+        box.innerHTML = `<span style="color:var(--red)">${esc(r.error || "检查更新失败")}</span>`;
+      } else if (r.has_update) {
+        box.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px">
+          <span><b>发现新版本 ${esc(r.latest)}</b>（当前 ${esc(r.current)}）</span>
+          <button class="btn btn-primary btn-sm" id="btn-dl-update">前往下载</button>
+        </div>`;
+        $("btn-dl-update")?.addEventListener("click", () => api("/api/open-url", "POST", { url: r.url }));
+      } else {
+        box.innerHTML = `<span style="color:var(--green);font-weight:600">当前已是最新版本（${esc(r.current)}）</span>`;
+      }
+    } catch (err) {
+      box.classList.remove("hidden");
+      box.innerHTML = `<span style="color:var(--red)">检查失败：${esc(err.message || err)}</span>`;
+    } finally {
+      btn.disabled = false; btn.textContent = "检查更新";
     }
   });
 

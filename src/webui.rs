@@ -6,7 +6,8 @@
 //! 100% compatible with Ubuntu, KylinOS UKUI, UOS, KDE, and ARM64).
 
 use crate::config::{
-    AppConfig, ConfirmMode, autostart_enabled, clear_history, read_history, set_autostart,
+    AppConfig, BlockedDevice, ConfirmMode, autostart_enabled, clear_history, read_history,
+    set_autostart,
 };
 use crate::firewall::{apply_firewall_fix, detect_firewall, dismiss_firewall};
 use crate::ipc::{RpcRequest, rpc_call};
@@ -42,6 +43,20 @@ struct ConfigInput {
 #[derive(Deserialize)]
 struct TrustRemoveInput {
     target: String,
+}
+
+#[derive(Deserialize)]
+struct BlockAddInput {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    brand: String,
+}
+
+#[derive(Deserialize)]
+struct OpenUrlInput {
+    url: String,
 }
 
 #[derive(Deserialize)]
@@ -224,6 +239,10 @@ async fn api_snapshot() -> Value {
             .as_ref()
             .and_then(|r| r.trusted_devices.clone())
             .unwrap_or_else(|| local_cfg.trusted_devices.clone());
+        let blocked = trust
+            .as_ref()
+            .and_then(|r| r.blocked_devices.clone())
+            .unwrap_or_else(|| local_cfg.blocked_devices.clone());
         let last_sender = trust
             .and_then(|r| r.last_sender)
             .or_else(|| sr.status.as_ref().and_then(|s| s.last_sender.clone()));
@@ -239,12 +258,14 @@ async fn api_snapshot() -> Value {
             .and_then(|s| s.firewall.clone());
         json!({
             "ok": true,
+            "app_version": env!("CARGO_PKG_VERSION"),
             "daemon_online": true,
             "status": sr.status,
             "firewall": fw,
             "autostart": autostart,
             "peers": peers,
             "trusted": trusted,
+            "blocked": blocked,
             "last_sender": last_sender,
             "history": history,
             "interfaces": interfaces,
@@ -256,12 +277,14 @@ async fn api_snapshot() -> Value {
         let fw = detect_firewall(lan.as_ref());
         json!({
             "ok": true,
+            "app_version": env!("CARGO_PKG_VERSION"),
             "daemon_online": false,
             "status": null,
             "firewall": fw,
             "autostart": autostart,
             "peers": [],
             "trusted": local_cfg.trusted_devices,
+            "blocked": local_cfg.blocked_devices,
             "last_sender": null,
             "history": read_history(30),
             "interfaces": interfaces,
@@ -326,6 +349,73 @@ async fn handle_api(method: &str, path: &str, body: &[u8]) -> Value {
             cfg.trusted_devices.remove(&inp.target);
             let _ = cfg.save();
             json!({ "ok": true, "message": "已移除受信任设备" })
+        }
+        ("POST", "/api/block/add") => {
+            let Ok(inp) = serde_json::from_slice::<BlockAddInput>(body) else {
+                return json!({ "ok": false, "error": "缺少设备参数" });
+            };
+            if let Ok(r) = rpc_call(
+                &RpcRequest::BlockAdd {
+                    id: inp.id.clone(),
+                    name: inp.name.clone(),
+                    brand: inp.brand.clone(),
+                },
+                5,
+            )
+            .await
+                && r.ok
+            {
+                return json!({ "ok": true, "message": r.message.unwrap_or_else(|| "已加入黑名单".into()) });
+            }
+            let mut cfg = AppConfig::load();
+            cfg.blocked_devices.insert(
+                inp.id.clone(),
+                BlockedDevice {
+                    name: if inp.name.is_empty() { inp.id } else { inp.name },
+                    brand: if inp.brand.is_empty() { "Huawei".into() } else { inp.brand },
+                    added_at: chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+                },
+            );
+            let _ = cfg.save();
+            json!({ "ok": true, "message": "已加入黑名单" })
+        }
+        ("POST", "/api/block/remove") => {
+            let Ok(inp) = serde_json::from_slice::<TrustRemoveInput>(body) else {
+                return json!({ "ok": false, "error": "缺少目标参数" });
+            };
+            if let Ok(r) = rpc_call(&RpcRequest::BlockRemove { target: inp.target.clone() }, 5).await
+                && r.ok
+            {
+                return json!({ "ok": true, "message": r.message.unwrap_or_else(|| "已移出黑名单".into()) });
+            }
+            let mut cfg = AppConfig::load();
+            cfg.blocked_devices.remove(&inp.target);
+            let _ = cfg.save();
+            json!({ "ok": true, "message": "已移出黑名单" })
+        }
+        ("GET", "/api/check-update") => tokio::task::spawn_blocking(check_latest_release)
+            .await
+            .unwrap_or_else(|e| json!({ "ok": false, "error": format!("检查更新失败: {e}") })),
+        ("POST", "/api/open-url") => {
+            let Ok(inp) = serde_json::from_slice::<OpenUrlInput>(body) else {
+                return json!({ "ok": false, "error": "缺少链接参数" });
+            };
+            let u = inp.url.trim();
+            let allowed = u.starts_with("https://github.com/XuLuzhang/lindrop")
+                || u.starts_with("https://gitee.com/")
+                || u.starts_with("https://gitcode.com/")
+                || u.starts_with("https://atomgit.com/")
+                || u.starts_with("mailto:xhw1251@gmail.com");
+            if !allowed {
+                return json!({ "ok": false, "error": "仅允许打开官方白名单链接" });
+            }
+            let target = u.to_string();
+            tokio::task::spawn_blocking(move || {
+                let mut cmd = Command::new("xdg-open");
+                cmd.arg(target);
+                let _ = spawn_reaped(cmd);
+            });
+            json!({ "ok": true })
         }
         ("POST", "/api/send") => {
             let Ok(inp) = serde_json::from_slice::<SendInput>(body) else {
@@ -433,6 +523,60 @@ async fn handle_api(method: &str, path: &str, body: &[u8]) -> Value {
         }
         _ => json!({ "ok": false, "error": "未知接口" }),
     }
+}
+
+fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
+    let cleaned = tag.trim().trim_start_matches(['v', 'V']);
+    let core = cleaned.split('-').next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().unwrap_or("0").parse().ok()?;
+    let patch = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn check_latest_release() -> Value {
+    let current = env!("CARGO_PKG_VERSION");
+    let ua = format!("LinDrop/{current}");
+    let out = Command::new("curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "8",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            &format!("User-Agent: {ua}"),
+            "https://api.github.com/repos/XuLuzhang/lindrop/releases/latest",
+        ])
+        .output();
+    let Ok(out) = out else {
+        return json!({ "ok": false, "current": current, "error": "未找到 curl，请直接前往项目主页查看新版本" });
+    };
+    if !out.status.success() {
+        return json!({ "ok": false, "current": current, "error": "连接 GitHub 检查更新超时或受限，请稍后重试或访问国内镜像" });
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else {
+        return json!({ "ok": false, "current": current, "error": "解析版本信息失败" });
+    };
+    let latest_tag = v.get("tag_name").and_then(Value::as_str).unwrap_or("");
+    let html_url = v
+        .get("html_url")
+        .and_then(Value::as_str)
+        .unwrap_or("https://github.com/XuLuzhang/lindrop/releases");
+    let notes = v.get("body").and_then(Value::as_str).unwrap_or("");
+    let has_update = match (parse_semver(current), parse_semver(latest_tag)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    };
+    json!({
+        "ok": true,
+        "current": format!("v{current}"),
+        "latest": latest_tag,
+        "has_update": has_update,
+        "url": html_url,
+        "notes": notes.chars().take(400).collect::<String>(),
+    })
 }
 
 fn spawn_reaped(mut cmd: Command) -> bool {

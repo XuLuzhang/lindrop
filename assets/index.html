@@ -43,12 +43,16 @@
         </button>
         <button class="nav-item" data-tab="trust">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-          <span>受信任手机</span>
+          <span>信任与黑名单</span>
           <span class="badge" id="nav-trust-count">0</span>
         </button>
         <button class="nav-item" data-tab="history">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
           <span>传输历史</span>
+        </button>
+        <button class="nav-item" data-tab="about">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+          <span>使用与关于</span>
         </button>
       </nav>
 
@@ -125,8 +129,8 @@
       <section class="page" id="page-trust">
         <div class="page-head">
           <div>
-            <h1>受信任手机</h1>
-            <p>基于 RSA 公钥指纹校验，信任后的手机发文件无需每次点击确认</p>
+            <h1>信任与黑名单</h1>
+            <p>白名单手机免确认秒收；黑名单设备将从附近列表隐藏并自动拒绝传输</p>
           </div>
         </div>
 
@@ -138,6 +142,11 @@
         <div class="card">
           <div class="card-title">已信任白名单</div>
           <div id="trusted-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">黑名单设备（已屏蔽）</div>
+          <div id="blocked-list"></div>
         </div>
       </section>
 
@@ -227,6 +236,48 @@
 
         <div class="card">
           <div id="history-list"></div>
+        </div>
+      </section>
+
+      <section class="page" id="page-about">
+        <div class="page-head">
+          <div>
+            <h1>使用与关于</h1>
+            <p>LinDrop（灵传）· Linux 原生局域网文件互传工具（GPL-3.0-only）</p>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">快速使用说明</div>
+          <ol class="guide-list">
+            <li><b>手机发电脑</b>：确保手机与电脑在同一局域网（台式机插有线即可，无需蓝牙/Wi-Fi），手机选中文件 → 分享 → 华为分享 → 点击本机名称即可接收。</li>
+            <li><b>电脑发手机</b>：手机亮屏开启「华为分享」（首次接收请设为「所有人可见」），在「传输与发送」页选中手机并选择文件即可直传。</li>
+            <li><b>信任与黑名单</b>：常用手机可加入白名单实现自动秒收；局域网内他人的设备可直接点击卡片上的「拉黑」屏蔽，不再可见。</li>
+            <li><b>防火墙提示</b>：若银河麒麟 / Ubuntu / Fedora 开启了防火墙，首页顶部会自动提示并支持「一键自动放行」。</li>
+          </ol>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">版本与更新检查</div>
+            <button class="btn btn-primary btn-sm" id="btn-check-update">检查更新</button>
+          </div>
+          <div class="list-sub" id="about-version-line">当前版本：v0.1.0 · 点击右上角检查 GitHub 最新版本</div>
+          <div id="update-result" class="update-box hidden"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">开源地址与问题反馈</div>
+          <div class="list-sub" style="margin-bottom:12px">
+            遇到 Bug 或功能建议？欢迎发邮件至 <b>xhw1251@gmail.com</b> 或在 GitHub 提交 Issue。
+          </div>
+          <div class="about-links">
+            <button class="btn btn-secondary btn-sm" id="btn-open-github">GitHub 主页</button>
+            <button class="btn btn-secondary btn-sm" id="btn-open-mirror" disabled title="国内镜像注册完成后启用">国内镜像（即将上线）</button>
+            <button class="btn btn-secondary btn-sm" id="btn-open-issues">提交 GitHub Issue</button>
+            <button class="btn btn-primary btn-sm" id="btn-mail-feedback">发送邮件反馈</button>
+            <button class="btn btn-ghost btn-sm" id="btn-copy-email">复制邮箱</button>
+          </div>
         </div>
       </section>
     </main>

@@ -10,7 +10,9 @@ use std::os::unix::io::AsRawFd;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
-use crate::config::{AppConfig, ConfirmMode, HistoryRecord, TrustedDevice, lock_path, socket_path};
+use crate::config::{
+    AppConfig, BlockedDevice, ConfirmMode, HistoryRecord, TrustedDevice, lock_path, socket_path,
+};
 use crate::firewall::FirewallStatus;
 
 /// Single-instance advisory file lock (`flock`).
@@ -72,6 +74,13 @@ pub enum RpcRequest {
     TrustList,
     TrustAddLast,
     TrustRemove { target: String },
+    BlockList,
+    BlockAdd {
+        id: String,
+        name: String,
+        brand: String,
+    },
+    BlockRemove { target: String },
     SetConfig {
         name: Option<String>,
         destination: Option<String>,
@@ -123,6 +132,8 @@ pub struct RpcResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trusted_devices: Option<std::collections::BTreeMap<String, TrustedDevice>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_devices: Option<std::collections::BTreeMap<String, BlockedDevice>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_sender: Option<LastSenderInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<AppConfig>,
@@ -139,6 +150,7 @@ impl RpcResponse {
             peers: None,
             history: None,
             trusted_devices: None,
+            blocked_devices: None,
             last_sender: None,
             config: None,
             message: Some(msg.into()),
@@ -153,6 +165,7 @@ impl RpcResponse {
             peers: None,
             history: None,
             trusted_devices: None,
+            blocked_devices: None,
             last_sender: None,
             config: None,
             message: None,

@@ -136,6 +136,14 @@ pub struct TrustedDevice {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockedDevice {
+    pub name: String,
+    #[serde(default)]
+    pub brand: String,
+    pub added_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     #[serde(default = "default_device_name")]
     pub name: String,
@@ -153,6 +161,8 @@ pub struct AppConfig {
     pub huawei_enabled: bool,
     #[serde(default)]
     pub trusted_devices: BTreeMap<String, TrustedDevice>,
+    #[serde(default)]
+    pub blocked_devices: BTreeMap<String, BlockedDevice>,
 }
 
 fn default_true() -> bool {
@@ -170,6 +180,7 @@ impl Default for AppConfig {
             auto_accept_trusted: true,
             huawei_enabled: true,
             trusted_devices: BTreeMap::new(),
+            blocked_devices: BTreeMap::new(),
         }
     }
 }
@@ -238,6 +249,10 @@ impl AppConfig {
 
     pub fn is_trusted(&self, device_id: &str) -> bool {
         self.trusted_devices.contains_key(device_id)
+    }
+
+    pub fn is_blocked(&self, device_id: &str) -> bool {
+        self.blocked_devices.contains_key(device_id)
     }
 }
 

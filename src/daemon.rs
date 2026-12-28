@@ -5,8 +5,8 @@
 //! LAN change recovery, D-Bus desktop notifications, and Unix socket RPC.
 
 use crate::config::{
-    AppConfig, ConfirmMode, HistoryRecord, TrustedDevice, append_history, clear_history,
-    format_size, huawei_identity_path, read_history, socket_path,
+    AppConfig, BlockedDevice, ConfirmMode, HistoryRecord, TrustedDevice, append_history,
+    clear_history, format_size, huawei_identity_path, read_history, socket_path,
 };
 use crate::desktop::DesktopNotifier;
 use crate::firewall::{FirewallStatus, apply_firewall_fix, detect_firewall, dismiss_firewall};
@@ -76,7 +76,12 @@ impl DaemonState {
     fn visible_peers(&mut self) -> Vec<PeerInfo> {
         let now = Instant::now();
         self.peers.retain(|_, v| now.duration_since(v.last_seen) < Duration::from_secs(12));
-        let mut list: Vec<PeerInfo> = self.peers.values().map(|v| v.info.clone()).collect();
+        let mut list: Vec<PeerInfo> = self
+            .peers
+            .values()
+            .filter(|v| !self.cfg.is_blocked(&v.info.id))
+            .map(|v| v.info.clone())
+            .collect();
         list.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
         list
     }
@@ -136,6 +141,7 @@ async fn handle_rpc_request(
                 peers: None,
                 history: None,
                 trusted_devices: None,
+                blocked_devices: None,
                 last_sender: None,
                 config: None,
                 message: None,
@@ -151,6 +157,7 @@ async fn handle_rpc_request(
                 peers: Some(peers),
                 history: None,
                 trusted_devices: None,
+                blocked_devices: None,
                 last_sender: None,
                 config: None,
                 message: None,
@@ -163,6 +170,7 @@ async fn handle_rpc_request(
             peers: None,
             history: Some(read_history(limit)),
             trusted_devices: None,
+            blocked_devices: None,
             last_sender: None,
             config: None,
             message: None,
@@ -180,6 +188,7 @@ async fn handle_rpc_request(
                 peers: None,
                 history: None,
                 trusted_devices: Some(st.cfg.trusted_devices.clone()),
+                blocked_devices: Some(st.cfg.blocked_devices.clone()),
                 last_sender: st.last_sender.clone(),
                 config: None,
                 message: None,
@@ -221,6 +230,62 @@ async fn handle_rpc_request(
                 removed.map(|d| d.name).unwrap_or(k)
             ))
         }
+        RpcRequest::BlockList => {
+            let st = state.read().await;
+            RpcResponse {
+                ok: true,
+                error: None,
+                status: None,
+                peers: None,
+                history: None,
+                trusted_devices: None,
+                blocked_devices: Some(st.cfg.blocked_devices.clone()),
+                last_sender: None,
+                config: None,
+                message: None,
+            }
+        }
+        RpcRequest::BlockAdd { id, name, brand } => {
+            let id = id.trim().to_string();
+            if id.is_empty() {
+                return RpcResponse::err("缺少设备 ID");
+            }
+            let mut st = state.write().await;
+            let disp_name = if name.trim().is_empty() { id.clone() } else { name.trim().to_string() };
+            let disp_brand = if brand.trim().is_empty() { "Huawei".to_string() } else { brand.trim().to_string() };
+            st.cfg.blocked_devices.insert(
+                id.clone(),
+                BlockedDevice {
+                    name: disp_name.clone(),
+                    brand: disp_brand,
+                    added_at: Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+                },
+            );
+            st.peers.remove(&id);
+            if let Err(e) = st.cfg.save() {
+                return RpcResponse::err(format!("保存配置失败: {e}"));
+            }
+            info!("[黑名单] 已屏蔽设备 {disp_name} ({id})");
+            RpcResponse::ok_msg(format!("已将 {disp_name} 加入黑名单，将不再显示该设备"))
+        }
+        RpcRequest::BlockRemove { target } => {
+            let mut st = state.write().await;
+            let key = st
+                .cfg
+                .blocked_devices
+                .iter()
+                .find(|(k, v)| k.as_str() == target || k.starts_with(&target) || v.name == target)
+                .map(|(k, _)| k.clone());
+            let Some(k) = key else {
+                return RpcResponse::err(format!("黑名单中未找到设备: {target}"));
+            };
+            let removed = st.cfg.blocked_devices.remove(&k);
+            let _ = st.cfg.save();
+            RpcResponse::ok_msg(format!(
+                "已将 {} 移出黑名单",
+                removed.map(|d| d.name).unwrap_or(k)
+            ))
+        }
         RpcRequest::SetConfig {
             name,
             destination,
@@ -259,6 +324,7 @@ async fn handle_rpc_request(
                 peers: None,
                 history: None,
                 trusted_devices: None,
+                blocked_devices: None,
                 last_sender: None,
                 config: Some(cfg_clone),
                 message: Some("配置已更新并热生效".into()),
@@ -438,17 +504,24 @@ async fn handle_incoming_huawei_tcp(
         &display_name,
         &dest_dir,
         move |offer| async move {
-            let is_trusted = {
+            let (is_trusted, is_blocked) = {
                 let mut st = state_for_approve.write().await;
-                st.last_sender = Some(LastSenderInfo {
-                    device_identifier: offer.peer_fingerprint.clone(),
-                    name: pname_clone.clone(),
-                    brand: pbrand_clone.clone(),
-                    seen_at: Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
-                });
-                st.cfg.is_trusted(&offer.peer_fingerprint)
+                let blocked = st.cfg.is_blocked(&offer.peer_fingerprint);
+                if !blocked {
+                    st.last_sender = Some(LastSenderInfo {
+                        device_identifier: offer.peer_fingerprint.clone(),
+                        name: pname_clone.clone(),
+                        brand: pbrand_clone.clone(),
+                        seen_at: Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+                    });
+                }
+                (st.cfg.is_trusted(&offer.peer_fingerprint), blocked)
             };
 
+            if is_blocked {
+                info!("黑名单设备，已静默拒绝来自 {pname_clone} 的传输");
+                return false;
+            }
             if trusted_only && !is_trusted {
                 info!("仅限受信任模式，已拒绝未信任设备 {pname_clone}");
                 return false;
@@ -819,36 +892,40 @@ pub async fn run_daemon(
                         }
                         let should_reply = {
                             let mut st = state.write().await;
-                            let now = Instant::now();
-                            let is_new = !st.peers.contains_key(&peer.id);
-                            if is_new && st.peers.len() >= MAX_TRACKED_PEERS {
-                                st.peers.retain(|_, v| now.duration_since(v.last_seen) < Duration::from_secs(12));
-                            }
-                            if !is_new || st.peers.len() < MAX_TRACKED_PEERS {
-                                st.peers.insert(peer.id.clone(), CachedPeer {
-                                    info: PeerInfo {
-                                        id: peer.id.clone(),
-                                        name: peer.name.clone(),
-                                        brand: peer.brand.clone(),
-                                        kind: peer.kind.clone(),
-                                        host: peer.host.to_string(),
-                                        port: peer.port,
-                                        protocol: "huawei".into(),
-                                    },
-                                    last_seen: now,
-                                });
-                                if is_new {
-                                    info!("[附近设备] {} [{} / {}] ({}:{})", peer.name, peer.brand, peer.kind, peer.host, peer.port);
+                            if st.cfg.is_blocked(&peer.id) {
+                                false
+                            } else {
+                                let now = Instant::now();
+                                let is_new = !st.peers.contains_key(&peer.id);
+                                if is_new && st.peers.len() >= MAX_TRACKED_PEERS {
+                                    st.peers.retain(|_, v| now.duration_since(v.last_seen) < Duration::from_secs(12));
                                 }
+                                if !is_new || st.peers.len() < MAX_TRACKED_PEERS {
+                                    st.peers.insert(peer.id.clone(), CachedPeer {
+                                        info: PeerInfo {
+                                            id: peer.id.clone(),
+                                            name: peer.name.clone(),
+                                            brand: peer.brand.clone(),
+                                            kind: peer.kind.clone(),
+                                            host: peer.host.to_string(),
+                                            port: peer.port,
+                                            protocol: "huawei".into(),
+                                        },
+                                        last_seen: now,
+                                    });
+                                    if is_new {
+                                        info!("[附近设备] {} [{} / {}] ({}:{})", peer.name, peer.brand, peer.kind, peer.host, peer.port);
+                                    }
+                                }
+                                if st.last_reply.len() >= MAX_TRACKED_PEERS {
+                                    st.last_reply.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
+                                }
+                                let ok = st.last_reply.get(&peer.host).map(|t| now.duration_since(*t) >= Duration::from_secs(2)).unwrap_or(true);
+                                if ok && (st.last_reply.contains_key(&peer.host) || st.last_reply.len() < MAX_TRACKED_PEERS) {
+                                    st.last_reply.insert(peer.host, now);
+                                }
+                                ok
                             }
-                            if st.last_reply.len() >= MAX_TRACKED_PEERS {
-                                st.last_reply.retain(|_, t| now.duration_since(*t) < Duration::from_secs(60));
-                            }
-                            let ok = st.last_reply.get(&peer.host).map(|t| now.duration_since(*t) >= Duration::from_secs(2)).unwrap_or(true);
-                            if ok && (st.last_reply.contains_key(&peer.host) || st.last_reply.len() < MAX_TRACKED_PEERS) {
-                                st.last_reply.insert(peer.host, now);
-                            }
-                            ok
                         };
                         if should_reply {
                             let (dev_name, recv_id) = {
