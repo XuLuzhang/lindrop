@@ -51,6 +51,67 @@ pub fn safe_filename_key(name: &str) -> Result<String> {
     Ok(name.nfc().collect::<String>().to_lowercase())
 }
 
+/// Validate a local Linux filename before sending (allows `:` and dotfiles, rejects path separators & control chars).
+pub fn safe_send_filename(name: &str) -> Result<String> {
+    if name.is_empty()
+        || name.len() > 255
+        || name == "."
+        || name == ".."
+        || name.contains(['/', '\\', '\0'])
+        || name.chars().any(char::is_control)
+    {
+        bail!("invalid send filename");
+    }
+    Ok(name.nfc().collect::<String>().to_lowercase())
+}
+
+/// Sanitize a peer-supplied filename for safe local saving without failing an entire batch
+/// on benign OS differences (like `:`, trailing spaces/dots, >255B Chinese names, or leading dots).
+/// Hard-rejects path traversal (`/`, `\`, `\0`, `.`, `..`).
+pub fn sanitize_received_filename(raw: &str) -> Result<String> {
+    if raw.is_empty() || raw == "." || raw == ".." || raw.contains(['/', '\\', '\0']) {
+        bail!("invalid path traversal filename");
+    }
+    let cleaned: String = raw
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .map(|c| if c == ':' { '_' } else { c })
+        .collect();
+    let trimmed = cleaned.trim_start_matches('.').trim_end_matches([' ', '.']).trim();
+    let base = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        "received_file".to_string()
+    } else if trimmed.len() <= 255 {
+        trimmed.to_string()
+    } else {
+        let p = Path::new(trimmed);
+        let ext = p.extension().and_then(|s| s.to_str()).filter(|e| e.len() <= 32);
+        if let Some(ext) = ext {
+            let suffix = format!(".{ext}");
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("file");
+            let max_stem = 255usize.saturating_sub(suffix.len());
+            let mut s = truncate_utf8_bytes(stem, max_stem).trim_end_matches([' ', '.']);
+            if s.is_empty() {
+                s = "file";
+            }
+            format!("{s}{suffix}")
+        } else {
+            let mut s = truncate_utf8_bytes(trimmed, 255).trim_end_matches([' ', '.']);
+            if s.is_empty() {
+                s = "received_file";
+            }
+            s.to_string()
+        }
+    };
+    safe_filename_key(&base)?;
+    Ok(base)
+}
+
 /// Atomically move `src` into `dest_dir` under `preferred_name` without overwriting.
 /// Appends ` (1)`, ` (2)`, ... on collision (keeping length <= 255 bytes) and sets mode `0644`.
 pub fn publish_exclusive(src: &Path, dest_dir: &Path, preferred_name: &str) -> Result<PathBuf> {

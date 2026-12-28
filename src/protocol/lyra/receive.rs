@@ -5,7 +5,7 @@
 //!
 //! Ported from GPL-3.0 upstream `TakeruF/androp` (`lyra_receiver.py`, `lyra_listen.py`, `lyra_incoming_batch.py`).
 
-use crate::fs_safe::{available_disk_space, publish_exclusive, safe_filename_key};
+use crate::fs_safe::{available_disk_space, publish_exclusive, sanitize_received_filename};
 use crate::net::LanInterface;
 use crate::protocol::lyra::control::{
     CONVERSATION, Control, KCP_HEADER_LEN, KCP_PUSH, KcpHeader, PbMap, PbVal, pb_bytes,
@@ -108,16 +108,11 @@ struct ManifestEntry {
 fn parse_manifest_entry(raw_entry: &[u8]) -> Result<ManifestEntry> {
     let entry = pb_fields_with_limit(raw_entry, MAX_BUSINESS)?;
     let raw_name = pb_bytes(&entry, 1).ok_or_else(|| anyhow::anyhow!("file_name"))?;
-    if raw_name.is_empty() || raw_name.len() > 240 {
+    if raw_name.is_empty() || raw_name.len() > 512 {
         bail!("file_name");
     }
-    let name = std::str::from_utf8(raw_name)
-        .map_err(|_| anyhow::anyhow!("file_name"))?
-        .to_string();
-    if name != name.trim() || name.chars().any(char::is_control) {
-        bail!("file_name");
-    }
-    safe_filename_key(&name)?;
+    let raw_str = std::str::from_utf8(raw_name).map_err(|_| anyhow::anyhow!("file_name"))?;
+    let name = sanitize_received_filename(raw_str)?;
     let size = pb_u64(&entry, 2).unwrap_or(0);
     if size > i64::MAX as u64 {
         bail!("invalid_size");
@@ -409,9 +404,13 @@ where
         }
         if let Ok(stream_name) = val_bytes(&row, 4, 5)
             && !stream_name.is_empty()
-            && stream_name != entry.name.as_bytes()
         {
-            bail!("stream_manifest");
+            let san = std::str::from_utf8(stream_name)
+                .ok()
+                .and_then(|s| sanitize_received_filename(s).ok());
+            if san.as_deref() != Some(entry.name.as_str()) {
+                bail!("stream_manifest");
+            }
         }
 
         lane.post(&choice(

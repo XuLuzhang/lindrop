@@ -93,35 +93,35 @@ pub fn decode_advertisement(data: &[u8], host: Ipv4Addr, lan: &LanInterface) -> 
     let mut opt_num = 0usize;
     let mut options: HashMap<usize, &[u8]> = HashMap::new();
 
+    let mut opt_count = 0usize;
     while offset < data.len() && data[offset] != 0xFF {
         let initial = data[offset];
         offset += 1;
         let delta = read_coap_ext(initial >> 4, data, &mut offset)?;
         let length = read_coap_ext(initial & 15, data, &mut offset)?;
         opt_num += delta;
-        if offset + length > data.len() || options.len() >= 16 {
+        opt_count += 1;
+        if offset + length > data.len() || opt_count > 32 {
             bail!("truncated discovery option");
         }
-        if options.insert(opt_num, &data[offset..offset + length]).is_some() {
-            bail!("duplicate CoAP option");
-        }
+        options.entry(opt_num).or_insert(&data[offset..offset + length]);
         offset += length;
     }
 
     if options.get(&11).copied() != Some(b"device_discover".as_slice())
-        || !options.keys().all(|k| matches!(k, 3 | 11 | 12))
         || offset >= data.len().saturating_sub(1)
     {
         bail!("unsupported discovery resource");
     }
     if let Some(&fmt) = options.get(&12)
         && fmt != b"2"
+        && fmt != [0x00, 0x32]
     {
         bail!("unsupported CoAP content format");
     }
 
     let mut payload = &data[offset + 1..];
-    if payload.ends_with(&[0]) {
+    while payload.ends_with(&[0]) {
         payload = &payload[..payload.len() - 1];
     }
     let val: Value = serde_json::from_slice(payload).context("parse discovery JSON")?;
@@ -134,9 +134,10 @@ pub fn decode_advertisement(data: &[u8], host: Ipv4Addr, lan: &LanInterface) -> 
     }
 
     let kind = match obj.get("type").and_then(Value::as_u64) {
-        Some(12) => "computer",
+        Some(12 | 2607) => "computer",
         Some(14) => "phone",
         Some(17) => "tablet",
+        Some(156) => "tv",
         _ => "unknown",
     };
 
@@ -147,7 +148,7 @@ pub fn decode_advertisement(data: &[u8], host: Ipv4Addr, lan: &LanInterface) -> 
     let cap0 = caps.first().and_then(Value::as_u64).unwrap_or(0);
     let mode = obj.get("mode").and_then(Value::as_u64).unwrap_or(999);
     if caps.is_empty()
-        || caps.len() > 4
+        || caps.len() > 8
         || !((cap0 & SHARE_CAPABILITY) != 0 || matches!(kind, "phone" | "tablet"))
         || !matches!(mode, 0 | 1 | 2 | 10)
     {
@@ -158,26 +159,33 @@ pub fn decode_advertisement(data: &[u8], host: Ipv4Addr, lan: &LanInterface) -> 
         .get("serviceData")
         .and_then(Value::as_str)
         .context("invalid discovery serviceData")?;
-    let ports: Vec<u16> = service
+    let raw_ports: Vec<&str> = service
         .split(',')
+        .map(str::trim)
         .filter_map(|item| item.strip_prefix("port:"))
-        .filter_map(|p| p.parse::<u16>().ok())
-        .filter(|&p| p >= 1)
+        .map(str::trim)
         .collect();
-    if ports.len() != 1 {
+    if raw_ports.len() != 1 {
         bail!("invalid or ambiguous discovery port");
     }
+    let port: u16 = raw_ports[0]
+        .parse()
+        .ok()
+        .filter(|&p| p >= 1)
+        .context("invalid discovery port number")?;
 
     let identity = obj
         .get("deviceId")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty() && s.len() <= 512)
         .context("invalid discovery deviceId")?;
-    let name = obj
+    let raw_name = obj
         .get("devicename")
         .and_then(Value::as_str)
-        .unwrap_or("Huawei");
-    if name.is_empty() || name.len() > 100 || name.chars().any(|c| (c as u32) < 32) {
+        .map(str::trim)
+        .unwrap_or("");
+    let name = if raw_name.is_empty() { "Huawei" } else { raw_name };
+    if name.chars().count() > 100 || name.len() > 400 || name.chars().any(|c| (c as u32) < 32) {
         bail!("invalid discovery devicename");
     }
 
@@ -198,7 +206,7 @@ pub fn decode_advertisement(data: &[u8], host: Ipv4Addr, lan: &LanInterface) -> 
     Ok(DiscoveredHuaweiPeer {
         id,
         host,
-        port: ports[0],
+        port,
         name: name.to_string(),
         brand: brand.to_string(),
         kind: kind.to_string(),

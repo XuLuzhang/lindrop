@@ -1013,6 +1013,7 @@ pub async fn run_daemon(
         let mut mdns_buf = [0u8; 9001];
         let mut lyra_buf = [0u8; 4096];
         let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut coap_tick_idx: u64 = 0;
         let mut lyra_tick = tokio::time::interval(Duration::from_secs(4));
         let mut net_check = tokio::time::interval(Duration::from_secs(3));
 
@@ -1036,7 +1037,11 @@ pub async fn run_daemon(
                         (st.busy.load(Ordering::Acquire), st.cfg.name.clone(), st.identity.recv_identity.clone())
                     };
                     if !busy {
-                        let pkt = build_advertisement(lan.address, tcp_port, &recv_id, &dev_name, true);
+                        // Alternate mode=10 (proactive: directly visible on HarmonyOS share sheet)
+                        // and mode=1 (discover: prompts nearby HarmonyOS phones to report their port).
+                        let discovering = (coap_tick_idx % 2) == 1;
+                        coap_tick_idx = coap_tick_idx.wrapping_add(1);
+                        let pkt = build_advertisement(lan.address, tcp_port, &recv_id, &dev_name, discovering);
                         send_broadcast_and_multicast(&udp_sock, &lan, &pkt).await;
                     }
                 }

@@ -3,14 +3,14 @@
 
 //! Huawei Share LAN sender: RSA/AES-GCM handshake, preview, and DFile batch streaming.
 
-use crate::fs_safe::safe_filename_key;
+use crate::fs_safe::safe_send_filename;
 use crate::protocol::huawei::crypto::{
     ByteReadResult, DFILE_CHUNK_SIZE, FrameHeader, Identity, MAGIC, META_ACK, META_ACK_TEXT,
     META_INFO, aes256_gcm_decrypt_flex, bytes_frame, channel_frame, decode_channel_frame,
     decode_tlvs, decrypt_control_frame, dfile_data_chunk, dfile_decrypt_control,
     dfile_encrypt_control, dfile_packet, dfile_settings, encode_tlv, encrypted_control_frame,
     envelope_plaintext_frame, envelope_rsa_frame, pack_frame, read_bytes_frame, read_dfile_frame,
-    read_frame, read_varint, unpack_envelope, unwrap_tlv,
+    read_frame, unpack_envelope, unwrap_tlv,
 };
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -64,7 +64,7 @@ impl SendBatch {
                 .and_then(|s| s.to_str())
                 .context("non-UTF-8 filename")?
                 .to_string();
-            let key = safe_filename_key(&name)?;
+            let key = safe_send_filename(&name)?;
             if !seen.insert(key) {
                 bail!("duplicate filename in batch: {name}");
             }
@@ -91,8 +91,11 @@ async fn write_all_flush(stream: &mut TcpStream, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn trim_nul(data: &[u8]) -> &[u8] {
-    data.strip_suffix(&[0]).unwrap_or(data)
+fn trim_nul(mut data: &[u8]) -> &[u8] {
+    while let Some(rest) = data.strip_suffix(&[0]) {
+        data = rest;
+    }
+    data
 }
 
 fn extension_summary(entries: &[SendEntry]) -> String {
@@ -192,13 +195,22 @@ async fn perform_send_handshake(stream: &mut TcpStream, identity: &Identity) -> 
     if cap_mode != 0 {
         bail!("unexpected capability reply mode");
     }
-    let cap_t3 = unwrap_tlv(cap_payload, 3)?;
-    let (tag, off) = read_varint(cap_t3, 0)?;
-    let (size, off) = read_varint(cap_t3, off)?;
-    if tag != 1 || off + size > cap_t3.len() {
-        bail!("unsupported peer secure version");
+    let cap_tlvs = decode_tlvs(cap_payload)?;
+    if cap_tlvs.iter().any(|(t, _)| *t == 1) {
+        bail!("对方设备正忙，请稍后重试");
     }
-    let ver_str = std::str::from_utf8(&cap_t3[off..off + size]).unwrap_or("0");
+    let cap_t3 = cap_tlvs
+        .iter()
+        .find(|(t, _)| *t == 3)
+        .map(|(_, v)| *v)
+        .context("missing peer capability TLV 3")?;
+    let cap_sub = decode_tlvs(cap_t3)?;
+    let ver_bytes = cap_sub
+        .iter()
+        .find(|(t, _)| *t == 1)
+        .map(|(_, v)| *v)
+        .context("unsupported peer secure version")?;
+    let ver_str = std::str::from_utf8(ver_bytes).unwrap_or("0");
     let secure_ver: u64 = ver_str.parse().unwrap_or(0) & 1;
 
     // Public key exchange
@@ -211,8 +223,8 @@ async fn perform_send_handshake(stream: &mut TcpStream, identity: &Identity) -> 
     }
     let peer_der = unwrap_tlv(unwrap_tlv(pk_payload, 6)?, 2)?;
     let peer_pub = RsaPublicKey::from_public_key_der(peer_der).context("parse peer RSA public key")?;
-    if peer_pub.size() != 256 {
-        bail!("unexpected peer RSA key size");
+    if !matches!(peer_pub.size(), 256 | 384 | 512) {
+        bail!("unexpected peer RSA key size ({} bytes)", peer_pub.size());
     }
 
     // Challenge -> session key
@@ -286,7 +298,38 @@ async fn send_file_preview(
     bail!("file preview acknowledgement limit exceeded")
 }
 
-async fn send_dfile_batch(file_stream: &mut TcpStream, file_key: &[u8; 32], batch: &SendBatch) -> Result<()> {
+async fn send_dfile_batch(file_stream: TcpStream, file_key: &[u8; 32], batch: &SendBatch) -> Result<()> {
+    use tokio::sync::mpsc;
+    struct AbortGuard(tokio::task::JoinHandle<()>);
+    impl Drop for AbortGuard {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let (mut f_read, mut f_write) = file_stream.into_split();
+    let (tx, mut rx) = mpsc::channel::<Result<(crate::protocol::huawei::crypto::DFileHeader, Vec<u8>)>>(128);
+    let _reader_guard = AbortGuard(tokio::spawn(async move {
+        loop {
+            match read_dfile_frame(&mut f_read, Duration::from_secs(90)).await {
+                Ok((hdr, raw)) => {
+                    // Continuously drain congestion control (11) & data flow-control ACK (5)
+                    // so the TCP receive window never stalls during large or multi-file sends.
+                    if matches!(hdr.kind, 5 | 11) {
+                        continue;
+                    }
+                    if tx.send(Ok((hdr, raw))).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
+                    break;
+                }
+            }
+        }
+    }));
+
     // Build & send encrypted DFile header frames (chunked to <= 1400 bytes per frame)
     let count_u16 = batch.entries.len() as u16;
     let mut payload = Vec::from(count_u16.to_be_bytes());
@@ -296,7 +339,9 @@ async fn send_dfile_batch(file_stream: &mut TcpStream, file_key: &[u8; 32], batc
         let unit_len = 12 + name_bytes.len();
         if payload.len() + unit_len > 1400 {
             let pkt = dfile_encrypt_control(file_key, &dfile_packet(1, 0, 1, &payload)?)?;
-            write_all_flush(file_stream, &pkt).await?;
+            tokio::time::timeout(Duration::from_secs(60), f_write.write_all(&pkt))
+                .await
+                .context("write DFile header timeout")??;
             payload = Vec::from(count_u16.to_be_bytes());
         }
         payload.extend_from_slice(&fid.to_be_bytes());
@@ -305,23 +350,31 @@ async fn send_dfile_batch(file_stream: &mut TcpStream, file_key: &[u8; 32], batc
         payload.extend_from_slice(name_bytes);
     }
     let pkt = dfile_encrypt_control(file_key, &dfile_packet(1, 0, 1, &payload)?)?;
-    write_all_flush(file_stream, &pkt).await?;
+    tokio::time::timeout(Duration::from_secs(60), f_write.write_all(&pkt))
+        .await
+        .context("write DFile header timeout")??;
+    f_write.flush().await?;
 
     let mut sent: HashSet<u16> = HashSet::new();
     let mut done: HashSet<u16> = HashSet::new();
+    let mut queued: std::collections::VecDeque<(crate::protocol::huawei::crypto::DFileHeader, Vec<u8>)> =
+        std::collections::VecDeque::new();
 
     loop {
-        let (hdr, raw_payload) = read_dfile_frame(file_stream, Duration::from_secs(60)).await?;
-        if hdr.kind == 11 {
-            continue;
-        }
-        if !matches!(hdr.kind, 2 | 3 | 5 | 6 | 9) || hdr.session != 0 || hdr.transaction != 1 || hdr.flags != 0 {
+        let (hdr, raw_payload) = if let Some(item) = queued.pop_front() {
+            item
+        } else {
+            tokio::time::timeout(Duration::from_secs(90), rx.recv())
+                .await
+                .context("等待接收端 DFile 控制帧超时")?
+                .context("DFile 连接意外关闭")??
+        };
+        if !matches!(hdr.kind, 2 | 3 | 6 | 9) || hdr.session != 0 || hdr.transaction != 1 || hdr.flags != 0 {
             bail!("unexpected batch control frame kind={}", hdr.kind);
         }
         let dec = dfile_decrypt_control(file_key, hdr, &raw_payload)?;
         match hdr.kind {
-            9 => bail!("peer reset batch transfer"),
-            5 => continue,
+            9 => bail!("对方已取消传输"),
             2 | 3 => {
                 if dec.is_empty() || dec.len() % 2 != 0 {
                     bail!("invalid file ID list");
@@ -342,10 +395,23 @@ async fn send_dfile_batch(file_stream: &mut TcpStream, file_key: &[u8; 32], batc
                         offset += to_read as u64;
                         let flag = if offset == entry.size { 3 } else if seq == 0 { 0 } else { 1 };
                         let frame = dfile_data_chunk(file_key, &buf[..to_read], seq, flag, fid)?;
-                        file_stream.write_all(&frame).await?;
+                        tokio::time::timeout(Duration::from_secs(60), f_write.write_all(&frame))
+                            .await
+                            .context("发送文件分块超时（网络中断或对方无响应）")??;
                         seq += 1;
+                        if seq.is_multiple_of(64) {
+                            while let Ok(msg) = rx.try_recv() {
+                                let item = msg?;
+                                if item.0.kind == 9 {
+                                    bail!("对方已取消传输");
+                                }
+                                queued.push_back(item);
+                            }
+                        }
                     }
-                    file_stream.flush().await?;
+                    tokio::time::timeout(Duration::from_secs(60), f_write.flush())
+                        .await
+                        .context("flush file stream timeout")??;
                     sent.insert(fid);
                 }
             }
@@ -355,14 +421,19 @@ async fn send_dfile_batch(file_stream: &mut TcpStream, file_key: &[u8; 32], batc
                 }
                 for chunk in dec.chunks_exact(2) {
                     let fid = u16::from_be_bytes([chunk[0], chunk[1]]);
-                    if fid == 0 || (fid as usize) > batch.entries.len() || !sent.contains(&fid) {
+                    let is_empty_file = fid > 0
+                        && (fid as usize) <= batch.entries.len()
+                        && batch.entries[(fid - 1) as usize].size == 0;
+                    if fid == 0 || (fid as usize) > batch.entries.len() || (!sent.contains(&fid) && !is_empty_file) {
                         bail!("peer reported DONE for invalid or unsent file ID {fid}");
                     }
                     done.insert(fid);
                 }
                 if done.len() == batch.entries.len() {
                     let ack = dfile_encrypt_control(file_key, &dfile_packet(7, 0, 1, b"")?)?;
-                    write_all_flush(file_stream, &ack).await?;
+                    let _ = tokio::time::timeout(Duration::from_secs(10), f_write.write_all(&ack)).await;
+                    let _ = f_write.flush().await;
+                    let _ = f_write.shutdown().await;
                     return Ok(());
                 }
             }
@@ -393,6 +464,8 @@ pub async fn send_files(
     let mut byte_stream: Option<TcpStream> = None;
     let mut byte_key = [0u8; 32];
     let mut file_key = [0u8; 32];
+    let mut receiver_accepted = false;
+    let mut meta_ack_handled = false;
     let deadline = Instant::now() + Duration::from_secs(60);
 
     while Instant::now() < deadline {
@@ -406,9 +479,13 @@ pub async fn send_files(
                 let fields: HashMap<usize, &[u8]> = decode_tlvs(val)?.into_iter().collect();
                 if *tag == 1 {
                     if fields.values().any(|&v| v == b"user_reject" || v == b"receiverCancel") {
-                        bail!("对方拒绝或取消了文件接收（首次传输请将手机华为分享设为「所有人可见」）");
+                        if receiver_accepted {
+                            bail!("对方已取消接收");
+                        }
+                        bail!("对方拒绝接收（首次传输请将手机华为分享设为「所有人可见」）");
                     }
                     if fields.get(&1).copied() == Some(b"user_confirm") {
+                        receiver_accepted = true;
                         let mut net_req = Vec::new();
                         net_req.extend_from_slice(&encode_tlv(1, b""));
                         net_req.extend_from_slice(&encode_tlv(2, b""));
@@ -442,6 +519,10 @@ pub async fn send_files(
             sequence += 1;
             write_all_flush(&mut ctrl, &pkt).await?;
         } else if ihdr.magic == META_ACK && plain == META_ACK_TEXT {
+            if meta_ack_handled {
+                continue;
+            }
+            meta_ack_handled = true;
             let pkt = channel_frame(&session_key, ihdr, META_ACK_TEXT, sequence)?;
             sequence += 1;
             write_all_flush(&mut ctrl, &pkt).await?;
@@ -503,12 +584,18 @@ pub async fn send_files(
                 .context("connect file channel timeout")??;
             write_all_flush(&mut fs, &dfile_settings(true)).await?;
             let (shdr, spayload) = read_dfile_frame(&mut fs, Duration::from_secs(6)).await?;
-            if shdr.kind != 8 || spayload.len() < 100 || spayload[91] != 1 {
+            if shdr.kind != 8
+                || spayload.len() < 100
+                || u16::from_be_bytes([spayload[2], spayload[3]]) != 2
+                || (u32::from_be_bytes(spayload[20..24].try_into()?) & 0x100) == 0
+                || spayload[91] != 1
+                || (u32::from_be_bytes(spayload[96..100].try_into()?) & 1) == 0
+            {
                 bail!("unsupported peer DFile settings");
             }
             let bs = byte_stream.as_mut().context("missing byte channel")?;
             send_file_preview(bs, identity, &session_key, &byte_key, &batch).await?;
-            send_dfile_batch(&mut fs, &file_key, &batch).await?;
+            send_dfile_batch(fs, &file_key, &batch).await?;
             tokio::time::sleep(Duration::from_millis(50)).await;
             return Ok(SendResult {
                 count: batch.entries.len(),

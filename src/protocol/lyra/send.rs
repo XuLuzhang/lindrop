@@ -5,7 +5,7 @@
 //!
 //! Ported from GPL-3.0 upstream `TakeruF/androp` (`lyra_express.py`, `lyra_sender.py`).
 
-use crate::fs_safe::safe_filename_key;
+use crate::fs_safe::safe_send_filename;
 use crate::protocol::lyra::control::{
     Control, PbVal, norm_pb_u32, pb_bytes, pb_fields, pb_message, pb_u64,
 };
@@ -297,7 +297,7 @@ fn prepare_send_items(paths: &[PathBuf]) -> Result<(Vec<SendItem>, u64)> {
             .and_then(|s| s.to_str())
             .ok_or_else(|| anyhow::anyhow!("无效文件名"))?
             .to_string();
-        let key = safe_filename_key(&name)?;
+        let key = safe_send_filename(&name)?;
         if !seen.insert(key) {
             bail!("批量发送不能包含重名文件: {name}");
         }

@@ -3,7 +3,7 @@
 
 //! Huawei Share LAN receiver: RSA/AES-GCM handshake, byte preview channel, and DFile batch streaming.
 
-use crate::fs_safe::{available_disk_space, publish_exclusive, safe_filename_key};
+use crate::fs_safe::{available_disk_space, publish_exclusive, sanitize_received_filename};
 use crate::protocol::huawei::crypto::{
     ByteReadResult, DFileHeader, FrameHeader, Identity, MAGIC, META_ACK, META_ACK_TEXT, META_INFO,
     PREVIEW_MTU, aes256_gcm_encrypt_16, bytes_frame, channel_frame, decode_channel_frame,
@@ -109,8 +109,8 @@ async fn perform_handshake(stream: &mut TcpStream, identity: &Identity) -> Resul
     }
     let peer_der = unwrap_tlv(unwrap_tlv(body, 6)?, 1)?;
     let peer_pub = RsaPublicKey::from_public_key_der(peer_der).context("parse peer RSA public key")?;
-    if peer_pub.size() != 256 {
-        bail!("unsupported peer RSA key size (expected 2048-bit)");
+    if !matches!(peer_pub.size(), 256 | 384 | 512) {
+        bail!("unsupported peer RSA key size ({} bytes)", peer_pub.size());
     }
     let pub_reply = encode_tlv(6, &encode_tlv(2, &identity.public_der));
     write_all_flush(stream, &envelope_plaintext_frame(&identity.device_hash, &pub_reply, 0)).await?;
@@ -177,8 +177,11 @@ async fn perform_handshake(stream: &mut TcpStream, identity: &Identity) -> Resul
     })
 }
 
-fn trim_nul(data: &[u8]) -> &[u8] {
-    data.strip_suffix(&[0]).unwrap_or(data)
+fn trim_nul(mut data: &[u8]) -> &[u8] {
+    while let Some(rest) = data.strip_suffix(&[0]) {
+        data = rest;
+    }
+    data
 }
 
 fn decode_b64_key(val: &Value) -> Result<[u8; 32]> {
@@ -274,11 +277,10 @@ impl DFileBatchReceiver {
             if offset + name_len > payload.len() {
                 bail!("truncated batch filename");
             }
-            let name = std::str::from_utf8(&payload[offset..offset + name_len])
-                .context("non-UTF-8 batch filename")?
-                .to_string();
+            let raw_name = std::str::from_utf8(&payload[offset..offset + name_len])
+                .context("non-UTF-8 batch filename")?;
             offset += name_len;
-            safe_filename_key(&name)?;
+            let name = sanitize_received_filename(raw_name)?;
             if fid == 0 || (fid as usize) > self.expected_count {
                 bail!("batch file ID out of range");
             }
@@ -347,15 +349,12 @@ impl DFileBatchReceiver {
                 let parsed = self.parse_batch_header(&dec)?;
                 let mut ack_ids = Vec::with_capacity(parsed.len() * 2);
                 for (fid, entry) in parsed {
-                    let key = safe_filename_key(&entry.name)?;
                     if let Some(prev) = self.metadata.get(&fid) {
                         if prev.name != entry.name || prev.size != entry.size {
                             bail!("batch file ID changed");
                         }
                     } else {
-                        if !self.seen_name_keys.insert(key) {
-                            bail!("duplicate batch basename");
-                        }
+                        let _ = self.seen_name_keys.insert(entry.name.clone());
                         let stage = self.staging_dir.join(fid.to_string());
                         OpenOptions::new()
                             .create_new(true)
@@ -433,6 +432,7 @@ impl DFileBatchReceiver {
                 self.done_ack_verified = true;
                 return Ok(true);
             }
+            9 => bail!("对方已取消传输"),
             _ => bail!("unsupported DFile receive stage (kind={kind})"),
         }
 
@@ -539,10 +539,14 @@ enum ByteReaderMsg {
     let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Result<Vec<u8>>>(16);
     tasks.0.push(tokio::spawn(async move {
         loop {
-            let res = read_frame(&mut ctrl_read, Duration::from_secs(3600)).await;
-            let is_err = res.is_err();
-            if ctrl_tx.send(res).await.is_err() || is_err {
-                break;
+            match read_frame(&mut ctrl_read, Duration::from_secs(60)).await {
+                Err(e) if e.to_string().contains("timeout") => continue,
+                res => {
+                    let is_err = res.is_err();
+                    if ctrl_tx.send(res).await.is_err() || is_err {
+                        break;
+                    }
+                }
             }
         }
     }));
@@ -618,10 +622,14 @@ enum ByteReaderMsg {
                     }
                     let Ok(bk) = krx.await else { return };
                     loop {
-                        let res = read_bytes_frame(&mut bread, &bk, Duration::from_secs(3600)).await;
-                        let stop = matches!(res, Ok(ByteReadResult::Eof) | Err(_));
-                        if btx.send(ByteReaderMsg::Data(res)).await.is_err() || stop {
-                            break;
+                        match read_bytes_frame(&mut bread, &bk, Duration::from_secs(60)).await {
+                            Err(e) if e.to_string().contains("timeout") => continue,
+                            res => {
+                                let stop = matches!(res, Ok(ByteReadResult::Eof) | Err(_));
+                                if btx.send(ByteReaderMsg::Data(res)).await.is_err() || stop {
+                                    break;
+                                }
+                            }
                         }
                     }
                 }));
@@ -707,16 +715,34 @@ enum ByteReaderMsg {
                             let bk = byte_key.context("missing byte key")?;
                             let wrapped = pack_frame(9, 0, 0, &plain);
                             let body = decrypt_control_frame(&wrapped, &hs.session_key)?;
-                            let _ = unwrap_tlv(&body, 8)?;
-                            if preview_ack_sent {
-                                bail!("repeated preview frame");
-                            }
-                            let ack_tlv = encode_tlv(1, &encode_tlv(8, b"previewOK"));
-                            let inner = encrypted_control_frame(&identity.device_hash, &hs.session_key, &ack_tlv, 0)?;
-                            let framed = bytes_frame(&bk, &inner[24..], 0)?;
                             let bw = byte_write.as_mut().context("missing byte writer")?;
-                            write_all_flush(bw, &framed).await?;
-                            preview_ack_sent = true;
+                            for (tag, val) in decode_tlvs(&body)? {
+                                match tag {
+                                    8 => {
+                                        if !preview_ack_sent {
+                                            let ack_tlv = encode_tlv(1, &encode_tlv(8, b"previewOK"));
+                                            let inner = encrypted_control_frame(&identity.device_hash, &hs.session_key, &ack_tlv, 0)?;
+                                            let framed = bytes_frame(&bk, &inner[24..], 0)?;
+                                            write_all_flush(bw, &framed).await?;
+                                            preview_ack_sent = true;
+                                        }
+                                    }
+                                    1 => {
+                                        let fields: HashMap<usize, &[u8]> = decode_tlvs(val)?.into_iter().collect();
+                                        if fields.values().any(|&v| matches!(v, b"senderCancel" | b"receiverCancel" | b"user_reject")) {
+                                            let ack_tlv = encode_tlv(1, &encode_tlv(3, b"senderCancelACK"));
+                                            if let Ok(inner) = encrypted_control_frame(&identity.device_hash, &hs.session_key, &ack_tlv, 0)
+                                                && let Ok(framed) = bytes_frame(&bk, &inner[24..], 0)
+                                            {
+                                                let _ = write_all_flush(bw, &framed).await;
+                                            }
+                                            bail!("对方已取消传输");
+                                        }
+                                        // Tag 15 avatar / informational byte-channel frames are safely ignored.
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     },
                 }
@@ -766,8 +792,17 @@ enum ByteReaderMsg {
                                     write_all_flush(&mut ctrl_write, &m_pkt).await?;
                                 }
                             }
-                            1 if matches!(fields.get(&1).copied(), Some(b"senderCancel" | b"receiverCancel" | b"user_reject")) => {
-                                bail!("phone cancelled transfer");
+                            1 => {
+                                if fields.values().any(|&v| matches!(v, b"senderCancel" | b"receiverCancel" | b"user_reject")) {
+                                    if fields.values().any(|&v| v == b"senderCancel") {
+                                        let ack = encode_tlv(1, &encode_tlv(3, b"senderCancelACK"));
+                                        if let Ok(pkt) = encrypted_control_frame(&identity.device_hash, &hs.session_key, &ack, 0) {
+                                            let _ = write_all_flush(&mut ctrl_write, &pkt).await;
+                                        }
+                                    }
+                                    bail!("对方已取消传输");
+                                }
+                                // Ignore non-fatal command 1 fields such as avatar (tag 15) or next_recv
                             }
                             _ => bail!("unsupported post-offer command tag {tag}"),
                         }
