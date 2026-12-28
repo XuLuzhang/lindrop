@@ -1,6 +1,6 @@
 [package]
 name = "lindrop"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["XuLuzhang <xhw1251@gmail.com>"]
 description = "LinDrop (灵传) — Native Rust Linux LAN file-sharing daemon & dual-ABI WebView app for Huawei Share & Xiaomi Share"

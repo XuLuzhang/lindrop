@@ -100,6 +100,21 @@
           <pre class="alert-cmds hidden" id="fw-cmds"></pre>
         </div>
 
+        <div class="alert-card alert-error hidden" id="err-report-alert">
+          <div class="alert-head">
+            <div>
+              <div class="alert-title" id="err-report-title">检测到最近一次传输异常，已自动打包诊断日志</div>
+              <div class="alert-sub" id="err-report-summary"></div>
+            </div>
+            <div class="actions">
+              <button class="btn btn-primary btn-sm" id="btn-err-feedback">一键反馈给作者</button>
+              <button class="btn btn-secondary btn-sm" id="btn-err-reveal">查看日志包</button>
+              <button class="btn btn-ghost btn-sm" id="btn-err-dismiss">暂不反馈</button>
+            </div>
+          </div>
+          <div class="alert-sub" id="err-report-path" style="margin-top:6px;font-family:monospace;font-size:11.5px"></div>
+        </div>
+
         <div class="card">
           <div class="card-title">附近发现的设备</div>
           <div class="peer-grid" id="peer-list"></div>
@@ -262,7 +277,7 @@
             <div class="card-title">版本与更新检查</div>
             <button class="btn btn-primary btn-sm" id="btn-check-update">检查更新</button>
           </div>
-          <div class="list-sub" id="about-version-line">当前版本：v0.1.0 · 点击右上角检查 GitHub 最新版本</div>
+          <div class="list-sub" id="about-version-line">当前版本：v0.2.0 · 点击右上角检查 GitHub 最新版本</div>
           <div id="update-result" class="update-box hidden"></div>
         </div>
 

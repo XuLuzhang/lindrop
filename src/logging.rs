@@ -215,3 +215,169 @@ pub fn export_diagnostic_file() -> Result<PathBuf> {
     f.sync_all()?;
     Ok(path)
 }
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ErrorReportInfo {
+    pub id: String,
+    pub time: String,
+    pub category: String,
+    pub summary: String,
+    pub bundle_path: String,
+}
+
+pub fn reports_dir() -> PathBuf {
+    data_dir().join("reports")
+}
+
+fn prune_old_reports(dir: &PathBuf, keep: usize) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.is_file() {
+                let m = e.metadata().ok()?.modified().ok()?;
+                Some((m, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, p) in files.into_iter().skip(keep) {
+        let _ = fs::remove_file(p);
+    }
+}
+
+/// Automatically collect system snapshot + recent logs when a transfer/protocol error occurs,
+/// package them into a `.tar.gz` archive under `~/.local/share/lindrop/reports/`, and prune old bundles.
+pub fn capture_error_bundle(slug: &str, category: &str, detail: &str) -> Result<ErrorReportInfo> {
+    let dir = reports_dir();
+    fs::create_dir_all(&dir)?;
+    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+
+    let now = Local::now();
+    let stamp = now.format("%Y%m%d-%H%M%S").to_string();
+    let time_str = now.format("%Y-%m-%d %H:%M:%S").to_string();
+    let safe_slug: String = slug
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(24)
+        .collect();
+    let safe_slug = if safe_slug.is_empty() { "error".to_string() } else { safe_slug };
+    let stem = format!("lindrop-bug-{safe_slug}-{stamp}");
+
+    let report_body = format!(
+        "=== 异常触发信息 ===\n\
+         异常分类 : {category}\n\
+         发生时间 : {time_str}\n\
+         错误详情 : {detail}\n\n\
+         {}",
+        build_diagnostic_report(300)
+    );
+
+    let stage_dir = dir.join(&stem);
+    let _ = fs::remove_dir_all(&stage_dir);
+    fs::create_dir_all(&stage_dir)?;
+    let summary_file = stage_dir.join("diagnostic-report.txt");
+    fs::write(&summary_file, report_body.as_bytes())?;
+    if let Ok(raw_log) = fs::read(log_file_path()) {
+        let keep = raw_log.len().min(512 * 1024);
+        let start = raw_log.len() - keep;
+        let _ = fs::write(stage_dir.join("lindrop.log"), &raw_log[start..]);
+    }
+
+    let tar_path = dir.join(format!("{stem}.tar.gz"));
+    let tar_ok = Command::new("tar")
+        .args(["-czf", &tar_path.to_string_lossy(), "-C", &dir.to_string_lossy(), &stem])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let _ = fs::remove_dir_all(&stage_dir);
+
+    let final_path = if tar_ok && tar_path.is_file() {
+        let _ = fs::set_permissions(&tar_path, fs::Permissions::from_mode(0o644));
+        tar_path
+    } else {
+        let txt_path = dir.join(format!("{stem}.txt"));
+        fs::write(&txt_path, report_body.as_bytes())?;
+        let _ = fs::set_permissions(&txt_path, fs::Permissions::from_mode(0o644));
+        txt_path
+    };
+
+    prune_old_reports(&dir, 10);
+
+    Ok(ErrorReportInfo {
+        id: stem,
+        time: time_str,
+        category: category.to_string(),
+        summary: detail.chars().take(240).collect(),
+        bundle_path: final_path.to_string_lossy().into_owned(),
+    })
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Build a `mailto:` URL targeting `xhw1251@gmail.com` pre-filled with the captured failure summary.
+pub fn build_feedback_mailto_url(info: &ErrorReportInfo) -> String {
+    let ver = env!("CARGO_PKG_VERSION");
+    let subj = format!("LinDrop v{ver} 异常反馈：{}", info.category);
+    let tail = read_recent_logs(25);
+    let tail_trim: String = tail.chars().rev().take(900).collect::<String>().chars().rev().collect();
+    let body = format!(
+        "版本：v{ver}\n\
+         系统：{} ({})\n\
+         异常分类：{}\n\
+         发生时间：{}\n\
+         错误详情：{}\n\n\
+         已自动打包完整诊断日志：{}\n\
+         （请直接将该压缩包拖入邮件附件）\n\n\
+         --- 最近关键日志 ---\n\
+         {}\n",
+        read_os_pretty_name(),
+        read_kernel_release(),
+        info.category,
+        info.time,
+        info.summary,
+        info.bundle_path,
+        tail_trim,
+    );
+    format!(
+        "mailto:xhw1251@gmail.com?subject={}&body={}",
+        percent_encode(&subj),
+        percent_encode(&body)
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_encoded_feedback_mailto() {
+        let info = ErrorReportInfo {
+            id: "lindrop-bug-test-20261228".into(),
+            time: "2026-12-28 18:45:00".into(),
+            category: "小米互传接收失败".into(),
+            summary: "Lyra 通道协商失败: port_conflict".into(),
+            bundle_path: "/tmp/lindrop-bug-test.tar.gz".into(),
+        };
+        let url = build_feedback_mailto_url(&info);
+        assert!(url.starts_with("mailto:xhw1251@gmail.com?subject="));
+        assert!(url.contains("&body="));
+        assert!(!url.contains(' '));
+        assert!(!url.contains('\n'));
+    }
+}

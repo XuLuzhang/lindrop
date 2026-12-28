@@ -47,6 +47,7 @@ struct NotifierInner {
     conn: Mutex<Option<Connection>>,
     waiters: Mutex<HashMap<u32, oneshot::Sender<Option<String>>>>,
     reveal_map: Mutex<HashMap<u32, (Vec<String>, PathBuf)>>,
+    feedback_map: Mutex<HashMap<u32, (String, PathBuf, String)>>,
 }
 
 impl DesktopNotifier {
@@ -56,6 +57,7 @@ impl DesktopNotifier {
                 conn: Mutex::new(None),
                 waiters: Mutex::new(HashMap::new()),
                 reveal_map: Mutex::new(HashMap::new()),
+                feedback_map: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -99,6 +101,18 @@ impl DesktopNotifier {
                             tokio::spawn(async move {
                                 reveal_files_with_conn(Some(&c), &paths, &fallback).await;
                             });
+                        } else if matches!(action.as_str(), "feedback" | "reveal")
+                            && let Some((bundle_path, parent_dir, mailto_url)) =
+                                inner.feedback_map.lock().await.remove(&nid)
+                        {
+                            let c = conn_clone.clone();
+                            let open_mail = action == "feedback";
+                            tokio::spawn(async move {
+                                reveal_files_with_conn(Some(&c), &[bundle_path], &parent_dir).await;
+                                if open_mail {
+                                    let _ = Command::new("xdg-open").arg(&mailto_url).status().await;
+                                }
+                            });
                         }
                     }
                 } else if member == "NotificationClosed"
@@ -108,6 +122,7 @@ impl DesktopNotifier {
                         let _ = tx.send(None);
                     }
                     inner.reveal_map.lock().await.remove(&nid);
+                    inner.feedback_map.lock().await.remove(&nid);
                 }
             }
             // Clear cached connection when the D-Bus signal stream ends so the next call reconnects cleanly.
@@ -224,6 +239,43 @@ impl DesktopNotifier {
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(300)).await;
                 inner.reveal_map.lock().await.remove(&nid);
+            });
+        }
+    }
+
+    pub async fn notify_error_feedback(&self, info: &crate::logging::ErrorReportInfo) {
+        if !Self::has_gui_session() {
+            return;
+        }
+        let title = format!("LinDrop {}（已自动打包日志）", info.category);
+        let body = format!(
+            "{}\n已采集最近日志并打包，是否反馈给作者排查？",
+            info.summary
+        );
+        let actions: &[&str] = if self.server_supports_actions().await {
+            &["feedback", "反馈给作者", "reveal", "查看日志包", "ignore", "暂不反馈"]
+        } else {
+            &[]
+        };
+        if let Some(nid) = self
+            .send_notify(&title, &body, "dialog-error", actions, 1, 15_000, None)
+            .await
+            && !actions.is_empty()
+        {
+            let parent = Path::new(&info.bundle_path)
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(crate::logging::reports_dir);
+            let mailto = crate::logging::build_feedback_mailto_url(info);
+            self.inner
+                .feedback_map
+                .lock()
+                .await
+                .insert(nid, (info.bundle_path.clone(), parent, mailto));
+            let inner = Arc::clone(&self.inner);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(300)).await;
+                inner.feedback_map.lock().await.remove(&nid);
             });
         }
     }

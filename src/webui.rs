@@ -256,12 +256,17 @@ async fn api_snapshot() -> Value {
             .status
             .as_ref()
             .and_then(|s| s.firewall.clone());
+        let last_err = sr
+            .status
+            .as_ref()
+            .and_then(|s| s.last_error_report.clone());
         json!({
             "ok": true,
             "app_version": env!("CARGO_PKG_VERSION"),
             "daemon_online": true,
             "status": sr.status,
             "firewall": fw,
+            "last_error_report": last_err,
             "autostart": autostart,
             "peers": peers,
             "trusted": trusted,
@@ -281,6 +286,7 @@ async fn api_snapshot() -> Value {
             "daemon_online": false,
             "status": null,
             "firewall": fw,
+            "last_error_report": null,
             "autostart": autostart,
             "peers": [],
             "trusted": local_cfg.trusted_devices,
@@ -426,6 +432,38 @@ async fn handle_api(method: &str, path: &str, body: &[u8]) -> Value {
         })
         .await
         .unwrap_or_else(|e| json!({ "ok": false, "error": format!("导出日志失败: {e}") })),
+        ("POST", "/api/error-report/feedback") => {
+            let info_opt = rpc_call(&RpcRequest::Status, 3)
+                .await
+                .ok()
+                .and_then(|r| r.status)
+                .and_then(|s| s.last_error_report);
+            let Some(info) = info_opt else {
+                return json!({ "ok": false, "error": "当前暂无待反馈的异常日志包" });
+            };
+            let bundle = info.bundle_path.clone();
+            let mailto = crate::logging::build_feedback_mailto_url(&info);
+            tokio::task::spawn_blocking(move || {
+                let parent = std::path::Path::new(&bundle)
+                    .parent()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                reveal_paths(&[bundle], &parent);
+                let mut cmd = Command::new("xdg-open");
+                cmd.arg(&mailto);
+                let _ = spawn_reaped(cmd);
+            });
+            json!({
+                "ok": true,
+                "bundle_path": info.bundle_path,
+                "message": "已定位诊断压缩包并打开邮件客户端（请将压缩包拖入附件）",
+            })
+        }
+        ("POST", "/api/error-report/dismiss") => match rpc_call(&RpcRequest::DismissErrorReport, 3).await {
+            Ok(r) if r.ok => json!({ "ok": true, "message": "已忽略该提示" }),
+            Ok(r) => json!({ "ok": false, "error": r.error.unwrap_or_else(|| "操作失败".into()) }),
+            Err(e) => json!({ "ok": false, "error": e.to_string() }),
+        },
         ("POST", "/api/open-url") => {
             let Ok(inp) = serde_json::from_slice::<OpenUrlInput>(body) else {
                 return json!({ "ok": false, "error": "缺少链接参数" });

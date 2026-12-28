@@ -94,7 +94,7 @@ lindrop stop               # 停止后台服务
 - [ ] **Milestone 3**：OPPO / vivo 互传联盟（BlueZ BLE 扫描与 GATT 广播）
 - [ ] **Milestone 4**：ARM64（飞腾/鲲鹏）与 LoongArch64 自动 Release 构建
 
-详细文档见：[VISION.md](docs/VISION.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [PROTOCOLS.md](docs/PROTOCOLS.md) · [ROADMAP.md](docs/ROADMAP.md)
+详细文档见：[CHANGELOG.md](CHANGELOG.md) · [VISION.md](docs/VISION.md) · [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [PROTOCOLS.md](docs/PROTOCOLS.md) · [ROADMAP.md](docs/ROADMAP.md)
 
 ## 关于作者
 

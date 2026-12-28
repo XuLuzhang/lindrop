@@ -326,6 +326,19 @@
     pre.textContent = cmds.join("\n");
   }
 
+  function renderErrorReport() {
+    const rep = snap?.last_error_report || snap?.status?.last_error_report;
+    const card = $("err-report-alert");
+    if (!rep) {
+      card.classList.add("hidden");
+      return;
+    }
+    card.classList.remove("hidden");
+    $("err-report-title").textContent = `${rep.category || "传输异常"}（${rep.time || ""}）— 已自动打包诊断日志，是否反馈？`;
+    $("err-report-summary").textContent = rep.summary || "";
+    $("err-report-path").textContent = rep.bundle_path ? `日志包：${rep.bundle_path}` : "";
+  }
+
   async function refresh() {
     if (userStopped) return;
     try {
@@ -335,6 +348,7 @@
         $("about-version-line").textContent = `当前版本：v${snap.app_version} · 点击右上角检查 GitHub 最新版本`;
       }
       renderFirewall();
+      renderErrorReport();
       renderPeers();
       renderTrust();
       syncSettingsForm(false);
@@ -347,6 +361,22 @@
   }
 
   // Bind UI actions
+  $("btn-err-feedback").addEventListener("click", async () => {
+    const r = await api("/api/error-report/feedback", "POST");
+    showToast(r.message || r.error || "已打开反馈邮件", !!r.ok);
+  });
+  $("btn-err-reveal").addEventListener("click", async () => {
+    const rep = snap?.last_error_report || snap?.status?.last_error_report;
+    if (rep?.bundle_path) {
+      const parent = rep.bundle_path.split("/").slice(0, -1).join("/") || "";
+      await api("/api/reveal", "POST", { paths: [rep.bundle_path], fallback_dir: parent });
+      showToast("已在文件管理器中定位诊断日志包", true);
+    }
+  });
+  $("btn-err-dismiss").addEventListener("click", async () => {
+    await api("/api/error-report/dismiss", "POST");
+    await refresh();
+  });
   $("btn-refresh").addEventListener("click", async () => {
     lastPeersSig = ""; lastTrustSig = ""; lastHistorySig = "";
     await refresh();

@@ -11,6 +11,7 @@ use crate::config::{
 use crate::desktop::DesktopNotifier;
 use crate::firewall::{FirewallStatus, apply_firewall_fix, detect_firewall, dismiss_firewall};
 use crate::ipc::{InstanceLock, LastSenderInfo, PeerInfo, RpcRequest, RpcResponse, StatusPayload};
+use crate::logging::ErrorReportInfo;
 use crate::net::{LanInterface, primary_lan_interface};
 use crate::protocol::huawei::coap::{
     bind_discovery_socket, build_advertisement, build_coap_ack, decode_advertisement,
@@ -77,7 +78,48 @@ struct DaemonState {
     ui_url: Option<String>,
     firewall: FirewallStatus,
     warned_firewall_key: Option<String>,
+    last_error_report: Option<ErrorReportInfo>,
     busy: Arc<AtomicBool>,
+}
+
+fn is_user_cancel_msg(msg: &str) -> bool {
+    msg.contains("对方已取消") || msg.contains("对方拒绝") || msg.contains("对方未接受")
+}
+
+async fn record_and_prompt_error(
+    state: &Arc<RwLock<DaemonState>>,
+    notifier: &DesktopNotifier,
+    slug: &str,
+    category: &str,
+    detail: &str,
+) {
+    if is_user_cancel_msg(detail) {
+        notifier
+            .notify_simple(&format!("LinDrop {category}"), detail, "dialog-information")
+            .await;
+        return;
+    }
+    let slug_s = slug.to_string();
+    let cat_s = category.to_string();
+    let det_s = detail.to_string();
+    let captured = tokio::task::spawn_blocking(move || {
+        crate::logging::capture_error_bundle(&slug_s, &cat_s, &det_s)
+    })
+    .await
+    .ok()
+    .and_then(|r| r.ok());
+    if let Some(info) = captured {
+        info!("[自动诊断] 已采集并打包异常日志 -> {}", info.bundle_path);
+        {
+            let mut st = state.write().await;
+            st.last_error_report = Some(info.clone());
+        }
+        notifier.notify_error_feedback(&info).await;
+    } else {
+        notifier
+            .notify_simple(&format!("LinDrop {category}"), detail, "dialog-error")
+            .await;
+    }
 }
 
 impl DaemonState {
@@ -146,6 +188,7 @@ async fn handle_rpc_request(
                     last_sender: st.last_sender.clone(),
                     ui_url: st.ui_url.clone(),
                     firewall: Some(st.firewall.clone()),
+                    last_error_report: st.last_error_report.clone(),
                 }),
                 peers: None,
                 history: None,
@@ -399,10 +442,10 @@ async fn handle_rpc_request(
                     ))
                 }
                 Err(e) => {
-                    error!("[发送失败] {}: {e:#}", target_peer.name);
-                    notifier
-                        .notify_simple("LinDrop 发送失败", &format!("{}: {e:#}", target_peer.name), "dialog-error")
-                        .await;
+                    let detail = format!("{} ({}): {e:#}", target_peer.name, target_peer.protocol);
+                    error!("[发送失败] {detail}");
+                    let slug = if target_peer.protocol == "lyra" { "xiaomi-send" } else { "huawei-send" };
+                    record_and_prompt_error(&state, &notifier, slug, "文件发送失败", &detail).await;
                     RpcResponse::err(format!("发送失败: {e:#}"))
                 }
             }
@@ -434,6 +477,10 @@ async fn handle_rpc_request(
                 st.firewall = fw;
             }
             RpcResponse::ok_msg("已忽略当前网段防火墙提示")
+        }
+        RpcRequest::DismissErrorReport => {
+            state.write().await.last_error_report = None;
+            RpcResponse::ok_msg("已忽略该异常反馈提示")
         }
         RpcRequest::Stop => {
             let sd = Arc::clone(&shutdown);
@@ -624,10 +671,9 @@ async fn handle_incoming_huawei_tcp(
         }
         Ok(_) => info!("[传输结束] 已拒绝来自 {peer_name} 的传输"),
         Err(e) => {
-            error!("[接收失败] {peer_name}: {e:#}");
-            notifier
-                .notify_simple("LinDrop 接收失败", &format!("{peer_name}: {e:#}"), "dialog-error")
-                .await;
+            let detail = format!("{peer_name}: {e:#}");
+            error!("[接收失败] {detail}");
+            record_and_prompt_error(&state, &notifier, "huawei-recv", "华为分享接收失败", &detail).await;
         }
     }
 }
@@ -734,10 +780,9 @@ async fn handle_incoming_lyra_udp(
         }
         Ok(res) => info!("[小米互传结束] 已拒绝来自 {} 的传输", res.peer_label),
         Err(e) => {
-            error!("[小米互传接收失败] {peer}: {e:#}");
-            notifier
-                .notify_simple("LinDrop 小米互传接收失败", &format!("{e:#}"), "dialog-error")
-                .await;
+            let detail = format!("{peer}: {e:#}");
+            error!("[小米互传接收失败] {detail}");
+            record_and_prompt_error(&state, &notifier, "xiaomi-recv", "小米互传接收失败", &detail).await;
         }
     }
 }
@@ -793,6 +838,7 @@ pub async fn run_daemon(
         ui_url: ui_url.clone(),
         firewall: FirewallStatus::default(),
         warned_firewall_key: None,
+        last_error_report: None,
         busy: Arc::new(AtomicBool::new(false)),
     }));
 

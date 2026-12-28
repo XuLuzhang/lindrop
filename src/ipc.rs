@@ -14,6 +14,7 @@ use crate::config::{
     AppConfig, BlockedDevice, ConfirmMode, HistoryRecord, TrustedDevice, lock_path, socket_path,
 };
 use crate::firewall::FirewallStatus;
+use crate::logging::ErrorReportInfo;
 
 /// Single-instance advisory file lock (`flock`).
 /// Kept on disk without unlinking on drop so rapid restarts cannot split-brain on separate inodes.
@@ -97,6 +98,7 @@ pub enum RpcRequest {
     },
     FirewallFix,
     FirewallDismiss,
+    DismissErrorReport,
     Stop,
 }
 
@@ -120,6 +122,8 @@ pub struct StatusPayload {
     pub ui_url: Option<String>,
     #[serde(default)]
     pub firewall: Option<FirewallStatus>,
+    #[serde(default)]
+    pub last_error_report: Option<ErrorReportInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
