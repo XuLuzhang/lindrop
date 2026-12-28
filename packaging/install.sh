@@ -44,7 +44,7 @@ cat > "$APP_DIR/lindrop.desktop" <<EOF
 Type=Application
 Name=LinDrop 灵传
 GenericName=LAN File Sharing
-Comment=华为分享局域网互传控制面板
+Comment=华为分享 / 小米互传局域网互传控制面板
 Exec=$UI_EXEC
 Icon=lindrop
 Terminal=false
@@ -118,25 +118,27 @@ if echo "$DOCTOR_OUT" | grep -q "\[WARN\] 检测到 .*防火墙\|\[WARN\] 检测
         [[ -x "$KF_BIN" ]] || KF_BIN="kylin-firewall"
         sudo "$KF_BIN" -D LinDrop-UDP >/dev/null 2>&1 || true
         sudo "$KF_BIN" -D LinDrop-TCP >/dev/null 2>&1 || true
-        sudo "$KF_BIN" -A LinDrop-UDP -d inbound -m all -p udp -L 5684 -a allow
-        sudo "$KF_BIN" -A LinDrop-TCP -d inbound -m all -p tcp -r "$TARGET_RANGE" -a allow
+        sudo "$KF_BIN" -D LinDrop-LAN >/dev/null 2>&1 || true
+        sudo "$KF_BIN" -A LinDrop-UDP -d inbound -m all -p udp -L 5684,5353 -a allow
+        sudo "$KF_BIN" -A LinDrop-LAN -d inbound -m all -p all -r "$TARGET_RANGE" -a allow
         echo "[OK] 银河麒麟防火墙规则已自动放行！"
       elif echo "$DOCTOR_OUT" | grep -q "firewalld"; then
         TARGET_CIDR="${LAN_CIDR:-192.168.0.0/16}"
-        sudo firewall-cmd --add-port=5684/udp --permanent
-        sudo firewall-cmd --add-rich-rule="rule family=\"ipv4\" source address=\"$TARGET_CIDR\" protocol value=\"tcp\" accept" --permanent
+        sudo firewall-cmd --add-port=5684/udp --add-port=5353/udp --permanent
+        sudo firewall-cmd --add-rich-rule="rule family=\"ipv4\" source address=\"$TARGET_CIDR\" accept" --permanent
         sudo firewall-cmd --reload
         echo "[OK] firewalld 规则已自动放行！"
       elif echo "$DOCTOR_OUT" | grep -q "UFW"; then
         TARGET_CIDR="${LAN_CIDR:-192.168.0.0/16}"
         sudo ufw allow 5684/udp
+        sudo ufw allow 5353/udp
         if [[ -n "$LAN_IFACE" ]]; then
-          sudo ufw allow in on "$LAN_IFACE" from "$TARGET_CIDR" proto tcp
+          sudo ufw allow in on "$LAN_IFACE" from "$TARGET_CIDR"
         else
-          sudo ufw allow from "$TARGET_CIDR" proto tcp
+          sudo ufw allow from "$TARGET_CIDR"
         fi
         mkdir -p "$HOME/.local/share/lindrop"
-        printf '{"entries":["ufw:%s"]}\n' "$TARGET_CIDR" > "$HOME/.local/share/lindrop/firewall-ok.json"
+        printf '{"entries":["v2:ufw:%s"]}\n' "$TARGET_CIDR" > "$HOME/.local/share/lindrop/firewall-ok.json"
         chmod 0600 "$HOME/.local/share/lindrop/firewall-ok.json"
         echo "[OK] UFW 规则已自动放行！"
       fi

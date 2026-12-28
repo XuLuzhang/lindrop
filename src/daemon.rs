@@ -19,6 +19,12 @@ use crate::protocol::huawei::coap::{
 use crate::protocol::huawei::crypto::Identity;
 use crate::protocol::huawei::receive::receive_session;
 use crate::protocol::huawei::send::send_files;
+use crate::protocol::lyra::mdns::{
+    MDNS_ADDR, MDNS_PORT, LyraMdnsEvent, bind_mdns_socket, build_advertisement_packet,
+    build_ptr_query, is_lyra_query, parse_mdns_events, truncate_lyra_label,
+};
+use crate::protocol::lyra::receive::{is_eligible_initial_packet, receive_lyra_session};
+use crate::protocol::lyra::send::send_lyra_files;
 use crate::tray::{TrayCommand, TrayController, TraySnapshot};
 use anyhow::Result;
 use chrono::Local;
@@ -63,6 +69,7 @@ struct DaemonState {
     lan: Option<LanInterface>,
     tcp_port: u16,
     huawei_udp_active: bool,
+    lyra_active: bool,
     peers: HashMap<String, CachedPeer>,
     last_reply: HashMap<Ipv4Addr, Instant>,
     last_sender: Option<LastSenderInfo>,
@@ -75,7 +82,7 @@ struct DaemonState {
 impl DaemonState {
     fn visible_peers(&mut self) -> Vec<PeerInfo> {
         let now = Instant::now();
-        self.peers.retain(|_, v| now.duration_since(v.last_seen) < Duration::from_secs(12));
+        self.peers.retain(|_, v| now.duration_since(v.last_seen) < Duration::from_secs(15));
         let mut list: Vec<PeerInfo> = self
             .peers
             .values()
@@ -132,6 +139,7 @@ async fn handle_rpc_request(
                     interface: st.lan.as_ref().map(|l| l.name.clone()),
                     address: st.lan.as_ref().map(|l| l.address.to_string()),
                     huawei_udp_active: st.huawei_udp_active,
+                    lyra_active: st.lyra_active,
                     peer_count,
                     trusted_count: st.cfg.trusted_devices.len(),
                     last_sender: st.last_sender.clone(),
@@ -346,8 +354,18 @@ async fn handle_rpc_request(
                 return RpcResponse::err("无效的目标 IP");
             };
             let file_paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-            match send_files(peer_ip, target_peer.port, lan.address, &identity, &display_name, &file_paths).await {
-                Ok(res) => {
+            let send_outcome = if target_peer.protocol == "lyra" {
+                let med = if target_peer.medium == 256 { 256 } else { 128 };
+                send_lyra_files(peer_ip, target_peer.port, med, lan.address, &display_name, &file_paths)
+                    .await
+                    .map(|r| (r.count, r.total_bytes))
+            } else {
+                send_files(peer_ip, target_peer.port, lan.address, &identity, &display_name, &file_paths)
+                    .await
+                    .map(|r| (r.count, r.total_bytes))
+            };
+            match send_outcome {
+                Ok((count, total_bytes)) => {
                     append_history(
                         &HistoryRecord {
                             time: Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
@@ -356,8 +374,8 @@ async fn handle_rpc_request(
                             peer: target_peer.name.clone(),
                             brand: target_peer.brand.clone(),
                             device_identifier: None,
-                            count: res.count,
-                            total: res.total_bytes,
+                            count,
+                            total: total_bytes,
                             files: paths,
                         },
                         200,
@@ -365,14 +383,14 @@ async fn handle_rpc_request(
                     notifier
                         .notify_simple(
                             "LinDrop 发送完成",
-                            &format!("已发送 {} 个文件至 {} ({})", res.count, target_peer.name, format_size(res.total_bytes)),
+                            &format!("已发送 {} 个文件至 {} ({})", count, target_peer.name, format_size(total_bytes)),
                             "emblem-default",
                         )
                         .await;
                     RpcResponse::ok_msg(format!(
                         "发送完成: {} 个文件 ({}) -> {}",
-                        res.count,
-                        format_size(res.total_bytes),
+                        count,
+                        format_size(total_bytes),
                         target_peer.name
                     ))
                 }
@@ -606,6 +624,114 @@ async fn handle_incoming_huawei_tcp(
     }
 }
 
+async fn handle_incoming_lyra_udp(
+    _busy_guard: BusyGuard,
+    udp_sock: tokio::net::UdpSocket,
+    peer: SocketAddrV4,
+    initial_packet: Vec<u8>,
+    local_ip: Ipv4Addr,
+    ident: [u8; 4],
+    label: Vec<u8>,
+    state: Arc<RwLock<DaemonState>>,
+    notifier: DesktopNotifier,
+) {
+    let (dest_dir, confirm_mode, trusted_only) = {
+        let st = state.read().await;
+        (st.cfg.destination_path(), st.cfg.confirm_mode, st.cfg.trusted_only)
+    };
+    if trusted_only {
+        return;
+    }
+
+    let notifier_for_approve = notifier.clone();
+    let dest_clone = dest_dir.clone();
+
+    let result = receive_lyra_session(
+        udp_sock,
+        peer,
+        &initial_packet,
+        local_ip,
+        ident,
+        &label,
+        &dest_dir,
+        move |offer| async move {
+            let summary = format!(
+                "来自 {} (Xiaomi · {})：{} 个文件（{}）",
+                offer.peer_label,
+                offer.first_name,
+                offer.file_count,
+                format_size(offer.total_bytes)
+            );
+            info!("[小米互传收到请求] {summary}");
+            if confirm_mode == ConfirmMode::Auto {
+                notifier_for_approve
+                    .notify_simple("LinDrop 正在接收小米互传文件", &summary, "folder-download")
+                    .await;
+                return true;
+            }
+            let prefer_dialog = confirm_mode == ConfirmMode::Dialog;
+            let accepted = notifier_for_approve
+                .ask_confirm(
+                    "LinDrop 收到小米互传请求",
+                    &format!("{summary}\n保存至 {}", dest_clone.display()),
+                    Duration::from_secs(26),
+                    prefer_dialog,
+                )
+                .await;
+            info!("[小米互传确认结果] {}", if accepted { "已接受" } else { "已拒绝" });
+            accepted
+        },
+    )
+    .await;
+
+    drop(_busy_guard);
+
+    match result {
+        Ok(res) if res.accepted => {
+            {
+                let mut st = state.write().await;
+                st.firewall.needs_attention = false;
+            }
+            let paths: Vec<String> = res.files.iter().map(|f| f.path.clone()).collect();
+            info!("[小米互传接收完成] 来自 {}，已保存 {} 个文件", res.peer_label, paths.len());
+            append_history(
+                &HistoryRecord {
+                    time: Local::now().format("%Y-%m-%dT%H:%M:%S").to_string(),
+                    direction: "receive".into(),
+                    state: "complete".into(),
+                    peer: res.peer_label.clone(),
+                    brand: "Xiaomi".into(),
+                    device_identifier: None,
+                    count: paths.len(),
+                    total: res.total_bytes,
+                    files: paths.clone(),
+                },
+                200,
+            );
+            notifier
+                .notify_received(
+                    "LinDrop 接收完成（小米互传）",
+                    &format!(
+                        "来自 {}：{} 个文件（{}），点击打开所在文件夹",
+                        res.peer_label,
+                        paths.len(),
+                        format_size(res.total_bytes)
+                    ),
+                    paths,
+                    dest_dir,
+                )
+                .await;
+        }
+        Ok(res) => info!("[小米互传结束] 已拒绝来自 {} 的传输", res.peer_label),
+        Err(e) => {
+            error!("[小米互传接收失败] {peer}: {e}");
+            notifier
+                .notify_simple("LinDrop 小米互传接收失败", &format!("{e}"), "dialog-error")
+                .await;
+        }
+    }
+}
+
 pub async fn run_daemon(
     name_override: Option<String>,
     dest_override: Option<String>,
@@ -650,6 +776,7 @@ pub async fn run_daemon(
         lan: None,
         tcp_port: 0,
         huawei_udp_active: false,
+        lyra_active: false,
         peers: HashMap::new(),
         last_reply: HashMap::new(),
         last_sender,
@@ -799,6 +926,7 @@ pub async fn run_daemon(
                 let mut st = state.write().await;
                 st.lan = None;
                 st.huawei_udp_active = false;
+                st.lyra_active = false;
             }
             tokio::select! {
                 _ = shutdown.notified() => break,
@@ -824,6 +952,20 @@ pub async fn run_daemon(
             }
         };
 
+        let mdns_sock = match bind_mdns_socket(&lan) {
+            Ok(s) => {
+                info!("[mDNS 5353] 已在 {} ({}) 启动小米互传发现与广播", lan.name, lan.address);
+                Some(s)
+            }
+            Err(e) => {
+                warn!("小米互传 mDNS 5353 绑定失败（华为分享仍正常运行）: {e}");
+                None
+            }
+        };
+        let mdns_dest = SocketAddr::V4(SocketAddrV4::new(MDNS_ADDR, MDNS_PORT));
+        let mut lyra_rx: Option<(tokio::net::UdpSocket, [u8; 4], u16)> = None;
+        let mut last_mdns_reply = Instant::now() - Duration::from_secs(5);
+
         let fw_lan = lan.clone();
         let fw = tokio::task::spawn_blocking(move || detect_firewall(Some(&fw_lan)))
             .await
@@ -833,6 +975,7 @@ pub async fn run_daemon(
             st.lan = Some(lan.clone());
             st.tcp_port = tcp_port;
             st.huawei_udp_active = true;
+            st.lyra_active = mdns_sock.is_some();
             st.firewall = fw.clone();
             let key = format!("{}:{}", fw.backend, lan.cidr());
             if fw.needs_attention && st.warned_firewall_key.as_deref() != Some(&key) {
@@ -855,7 +998,10 @@ pub async fn run_daemon(
         }
 
         let mut recv_buf = [0u8; 8192];
+        let mut mdns_buf = [0u8; 9001];
+        let mut lyra_buf = [0u8; 4096];
         let mut tick = tokio::time::interval(Duration::from_secs(1));
+        let mut lyra_tick = tokio::time::interval(Duration::from_secs(4));
         let mut net_check = tokio::time::interval(Duration::from_secs(3));
 
         let should_exit = loop {
@@ -910,6 +1056,7 @@ pub async fn run_daemon(
                                             host: peer.host.to_string(),
                                             port: peer.port,
                                             protocol: "huawei".into(),
+                                            medium: 0,
                                         },
                                         last_seen: now,
                                     });
@@ -937,6 +1084,146 @@ pub async fn run_daemon(
                         }
                     }
                 }
+                _ = lyra_tick.tick() => {
+                    if let Some(ref ms) = mdns_sock {
+                        let (busy, dev_name, trusted_only, xiaomi_enabled) = {
+                            let st = state.read().await;
+                            (
+                                st.busy.load(Ordering::Acquire),
+                                st.cfg.name.clone(),
+                                st.cfg.trusted_only,
+                                st.cfg.xiaomi_enabled,
+                            )
+                        };
+                        if xiaomi_enabled {
+                            let q = build_ptr_query();
+                            let _ = ms.send_to(&q, mdns_dest).await;
+                        }
+                        let label = truncate_lyra_label(&dev_name);
+                        if xiaomi_enabled && !trusted_only && !busy {
+                            if lyra_rx.is_none()
+                                && let Ok(s) = tokio::net::UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(lan.address, 0))).await
+                                && let Ok(local_addr) = s.local_addr()
+                            {
+                                let mut id = [0u8; 4];
+                                rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut id);
+                                lyra_rx = Some((s, id, local_addr.port()));
+                            }
+                            if let Some((_, id, port)) = lyra_rx.as_ref() {
+                                let pkt = build_advertisement_packet(*id, lan.address, *port, &label, 120);
+                                let _ = ms.send_to(&pkt, mdns_dest).await;
+                            }
+                        } else if let Some((_, old_id, old_port)) = lyra_rx.take() {
+                            let bye = build_advertisement_packet(old_id, lan.address, old_port, &label, 0);
+                            let _ = ms.send_to(&bye, mdns_dest).await;
+                        }
+                    }
+                }
+                res = async {
+                    match mdns_sock.as_ref() {
+                        Some(s) => s.recv_from(&mut mdns_buf).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Ok((n, SocketAddr::V4(src))) = res {
+                        let pkt = &mdns_buf[..n];
+                        if is_lyra_query(pkt)
+                            && last_mdns_reply.elapsed() >= Duration::from_millis(500)
+                            && let Some(ref ms) = mdns_sock
+                            && let Some((_, id, port)) = lyra_rx.as_ref()
+                        {
+                            let (busy, dev_name, trusted_only, xiaomi_enabled) = {
+                                let st = state.read().await;
+                                (st.busy.load(Ordering::Acquire), st.cfg.name.clone(), st.cfg.trusted_only, st.cfg.xiaomi_enabled)
+                            };
+                            if xiaomi_enabled && !trusted_only && !busy {
+                                last_mdns_reply = Instant::now();
+                                let label = truncate_lyra_label(&dev_name);
+                                let adv = build_advertisement_packet(*id, lan.address, *port, &label, 120);
+                                let _ = ms.send_to(&adv, mdns_dest).await;
+                            }
+                        }
+                        let events = parse_mdns_events(pkt, src, &lan);
+                        if !events.is_empty() {
+                            let mut st = state.write().await;
+                            if st.cfg.xiaomi_enabled {
+                                let now = Instant::now();
+                                for ev in events {
+                                    match ev {
+                                        LyraMdnsEvent::Candidate(c) => {
+                                            if st.cfg.is_blocked(&c.peer_id) {
+                                                continue;
+                                            }
+                                            let is_new = !st.peers.contains_key(&c.peer_id);
+                                            if is_new && st.peers.len() >= MAX_TRACKED_PEERS {
+                                                st.peers.retain(|_, v| now.duration_since(v.last_seen) < Duration::from_secs(15));
+                                            }
+                                            if !is_new || st.peers.len() < MAX_TRACKED_PEERS {
+                                                if is_new {
+                                                    info!("[附近设备] {} [Xiaomi / {}] ({}:{})", c.name, c.kind, c.host, c.port);
+                                                }
+                                                st.peers.insert(c.peer_id.clone(), CachedPeer {
+                                                    info: PeerInfo {
+                                                        id: c.peer_id,
+                                                        name: c.name,
+                                                        brand: "Xiaomi".into(),
+                                                        kind: c.kind,
+                                                        host: c.host.to_string(),
+                                                        port: c.port,
+                                                        protocol: "lyra".into(),
+                                                        medium: c.medium,
+                                                    },
+                                                    last_seen: now,
+                                                });
+                                            }
+                                        }
+                                        LyraMdnsEvent::Withdrawal(w) => {
+                                            st.peers.retain(|_, v| {
+                                                !(v.info.protocol == "lyra"
+                                                    && v.info.host == w.host.to_string()
+                                                    && v.info.port == w.port
+                                                    && v.info.medium == w.medium)
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                res = async {
+                    match lyra_rx.as_ref() {
+                        Some((s, _, _)) => s.recv_from(&mut lyra_buf).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let Ok((n, SocketAddr::V4(src))) = res
+                        && is_eligible_initial_packet(&lan, src, &lyra_buf[..n])
+                    {
+                        let (guard_opt, dev_name, allowed) = {
+                            let st = state.read().await;
+                            let ok = st.cfg.xiaomi_enabled && !st.cfg.trusted_only;
+                            let g = if ok { BusyGuard::try_acquire(&st.busy) } else { None };
+                            (g, st.cfg.name.clone(), ok)
+                        };
+                        if allowed
+                            && let Some(guard) = guard_opt
+                            && let Some((rx_sock, rx_id, rx_port)) = lyra_rx.take()
+                        {
+                            let label = truncate_lyra_label(&dev_name);
+                            if let Some(ref ms) = mdns_sock {
+                                let bye = build_advertisement_packet(rx_id, lan.address, rx_port, &label, 0);
+                                let _ = ms.send_to(&bye, mdns_dest).await;
+                            }
+                            let init_pkt = lyra_buf[..n].to_vec();
+                            let st = Arc::clone(&state);
+                            let ntf = notifier.clone();
+                            tokio::spawn(handle_incoming_lyra_udp(
+                                guard, rx_sock, src, init_pkt, lan.address, rx_id, label, st, ntf,
+                            ));
+                        }
+                    }
+                }
                 res = tcp_listener.accept() => {
                     if let Ok((stream, addr)) = res
                         && let IpAddr::V4(peer_ip) = addr.ip()
@@ -949,6 +1236,14 @@ pub async fn run_daemon(
             }
         };
 
+        if let Some(ref ms) = mdns_sock
+            && let Some((_, old_id, old_port)) = lyra_rx.take()
+        {
+            let dev_name = state.read().await.cfg.name.clone();
+            let label = truncate_lyra_label(&dev_name);
+            let bye = build_advertisement_packet(old_id, lan.address, old_port, &label, 0);
+            let _ = ms.send_to(&bye, mdns_dest).await;
+        }
         if should_exit {
             break;
         }

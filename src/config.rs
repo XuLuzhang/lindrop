@@ -159,6 +159,8 @@ pub struct AppConfig {
     pub auto_accept_trusted: bool,
     #[serde(default = "default_true")]
     pub huawei_enabled: bool,
+    #[serde(default = "default_true")]
+    pub xiaomi_enabled: bool,
     #[serde(default)]
     pub trusted_devices: BTreeMap<String, TrustedDevice>,
     #[serde(default)]
@@ -179,6 +181,7 @@ impl Default for AppConfig {
             trusted_only: false,
             auto_accept_trusted: true,
             huawei_enabled: true,
+            xiaomi_enabled: true,
             trusted_devices: BTreeMap::new(),
             blocked_devices: BTreeMap::new(),
         }

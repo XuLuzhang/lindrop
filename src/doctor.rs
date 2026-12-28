@@ -58,10 +58,11 @@ pub async fn run_doctor() -> i32 {
         Ok(resp) if resp.ok => {
             if let Some(st) = resp.status {
                 println!(
-                    "[OK] 守护进程运行中 (PID {}, 设备名: {}, UDP 5684: {})",
+                    "[OK] 守护进程运行中 (PID {}, 设备名: {}, 华为分享: {}, 小米互传: {})",
                     st.pid,
                     st.name,
-                    if st.huawei_udp_active { "已监听" } else { "未监听" }
+                    if st.huawei_udp_active { "UDP 5684" } else { "未监听" },
+                    if st.lyra_active { "mDNS 5353" } else { "未监听" }
                 );
             }
         }
@@ -113,7 +114,7 @@ pub async fn run_doctor() -> i32 {
         println!("[OK] {}", fw.summary);
     } else {
         println!("[OK] {}", fw.summary);
-        println!("     如使用自定义 iptables/nftables，请确保放行局域网 UDP 5684 及同网段 TCP。");
+        println!("     如使用自定义 iptables/nftables，请确保放行局域网 UDP 5684/5353 及同网段 TCP/UDP。");
     }
 
     println!("\n自检结论: {}", if ok_all { "一切就绪！" } else { "存在需要处理的项，请按上方提示修复。" });

@@ -187,6 +187,18 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
                     "华为分享   : {}",
                     if st.huawei_udp_active { "监听中 (UDP 5684)" } else { "未启动" }
                 );
+                println!(
+                    "小米互传   : {}",
+                    if st.lyra_active {
+                        if st.trusted_only {
+                            "仅发现 (mDNS 5353，受信任模式下关闭公开接收)"
+                        } else {
+                            "监听中 (mDNS 5353 + Lyra)"
+                        }
+                    } else {
+                        "未启动"
+                    }
+                );
                 println!("附近设备   : {} 台", st.peer_count);
                 println!("受信任设备 : {} 台", st.trusted_count);
                 if let Some(ls) = st.last_sender {
@@ -203,7 +215,7 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
                 return Ok(0);
             }
             if peers.is_empty() {
-                println!("当前未发现附近设备（请确保手机与电脑在同一局域网并开启华为分享）。");
+                println!("当前未发现附近设备（请确保手机与电脑在同一局域网并开启华为分享或小米互传）。");
                 return Ok(0);
             }
             for (idx, p) in peers.iter().enumerate() {
@@ -226,7 +238,7 @@ pub async fn dispatch(cli: Cli) -> Result<i32> {
             } else {
                 let peers = rpc_call(&RpcRequest::Peers, 5).await?.peers.unwrap_or_default();
                 if peers.is_empty() {
-                    bail!("当前未发现附近设备。请先在手机上开启华为分享并亮屏。");
+                    bail!("当前未发现附近设备。请先在手机上开启华为分享或小米互传并亮屏。");
                 } else if peers.len() == 1 {
                     println!("自动选择唯一附近设备: {} [{}]", peers[0].name, peers[0].brand);
                     peers[0].id.clone()

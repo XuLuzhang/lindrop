@@ -134,8 +134,10 @@ fn kylin_firewall_running(kf_bin: &str) -> bool {
 }
 
 fn parse_kylin_rules_allows(rules_out: &str, ip_range: &str) -> bool {
-    let mut has_udp = false;
+    let mut has_huawei_udp = false;
+    let mut has_mdns_udp = false;
     let mut has_tcp = false;
+    let mut has_lan_udp = false;
     for line in rules_out.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() < 11 {
@@ -151,14 +153,22 @@ fn parse_kylin_rules_allows(rules_out: &str, ip_range: &str) -> bool {
         if prog != "all" || action != "allow" || status != "on" || !matches!(dir, "inbound" | "all") {
             continue;
         }
-        if matches!(proto, "udp" | "all") && local_ports.split(',').any(|p| p == "5684") {
-            has_udp = true;
+        if matches!(proto, "udp" | "all") {
+            if local_ports == "all" || local_ports.split(',').any(|p| p == "5684") {
+                has_huawei_udp = true;
+            }
+            if local_ports == "all" || local_ports.split(',').any(|p| p == "5353") {
+                has_mdns_udp = true;
+            }
+            if (remote_ip == ip_range || remote_ip == "all") && local_ports == "all" {
+                has_lan_udp = true;
+            }
         }
         if matches!(proto, "tcp" | "all") && (remote_ip == ip_range || remote_ip == "all") && local_ports == "all" {
             has_tcp = true;
         }
     }
-    has_udp && has_tcp
+    has_huawei_udp && has_mdns_udp && has_tcp && has_lan_udp
 }
 
 fn firewalld_running() -> bool {
@@ -180,12 +190,12 @@ fn parse_firewalld_allows(list_all: &str, cidr: &str) -> bool {
     if first_line.starts_with("trusted") {
         return true;
     }
-    let has_udp = list_all.contains("5684/udp");
-    let has_tcp = list_all.contains(cidr) && list_all.contains("tcp") && list_all.contains("accept");
+    let has_udp = list_all.contains("5684/udp") && (list_all.contains("5353/udp") || list_all.contains("mdns"));
+    let has_lan = list_all.contains(cidr) && list_all.contains("accept");
     let has_source = list_all
         .lines()
         .any(|l| l.trim_start().starts_with("sources:") && l.contains(cidr));
-    (has_udp && has_tcp) || has_source
+    (has_udp && has_lan) || has_source
 }
 
 fn ufw_enabled_from_conf(conf: &str) -> bool {
@@ -213,7 +223,7 @@ pub fn detect_firewall(lan: Option<&LanInterface>) -> FirewallStatus {
     if let Some(kf) = find_kylin_firewall()
         && kylin_firewall_running(&kf)
     {
-        let key = format!("kylin-firewall:{cidr}");
+        let key = format!("v2:kylin-firewall:{cidr}");
         let allowed_live = Command::new(&kf)
             .arg("-S")
             .output()
@@ -223,8 +233,8 @@ pub fn detect_firewall(lan: Option<&LanInterface>) -> FirewallStatus {
             .unwrap_or(false);
         let allowed = allowed_live || has_marker(&key);
         let cmds = vec![
-            format!("sudo {kf} -A LinDrop-UDP -d inbound -m all -p udp -L 5684 -a allow"),
-            format!("sudo {kf} -A LinDrop-TCP -d inbound -m all -p tcp -r {ip_range} -a allow"),
+            format!("sudo {kf} -A LinDrop-UDP -d inbound -m all -p udp -L 5684,5353 -a allow"),
+            format!("sudo {kf} -A LinDrop-LAN -d inbound -m all -p all -r {ip_range} -a allow"),
         ];
         return FirewallStatus {
             backend: "kylin-firewall".into(),
@@ -232,16 +242,16 @@ pub fn detect_firewall(lan: Option<&LanInterface>) -> FirewallStatus {
             needs_attention: !allowed,
             can_auto_fix,
             summary: if allowed {
-                format!("银河麒麟防火墙运行中，已放行局域网 ({ip_range}) 互传规则")
+                format!("银河麒麟防火墙运行中，已放行局域网 ({ip_range}) 华为/小米互传规则")
             } else {
-                format!("检测到银河麒麟防火墙正在运行，可能拦截华为分享入站连接（网段 {ip_range}）")
+                format!("检测到银河麒麟防火墙正在运行，可能拦截华为分享 / 小米互传入站连接（网段 {ip_range}）")
             },
             commands: cmds,
         };
     }
 
     if firewalld_running() {
-        let key = format!("firewalld:{cidr}");
+        let key = format!("v2:firewalld:{cidr}");
         let allowed_live = Command::new("firewall-cmd")
             .arg("--list-all")
             .output()
@@ -250,11 +260,9 @@ pub fn detect_firewall(lan: Option<&LanInterface>) -> FirewallStatus {
             .map(|o| parse_firewalld_allows(&String::from_utf8_lossy(&o.stdout), &cidr))
             .unwrap_or(false);
         let allowed = allowed_live || has_marker(&key);
-        let rich = format!(
-            "rule family=\"ipv4\" source address=\"{cidr}\" protocol value=\"tcp\" accept"
-        );
+        let rich = format!("rule family=\"ipv4\" source address=\"{cidr}\" accept");
         let cmds = vec![
-            "sudo firewall-cmd --add-port=5684/udp --permanent".into(),
+            "sudo firewall-cmd --add-port=5684/udp --add-port=5353/udp --permanent".into(),
             format!("sudo firewall-cmd --add-rich-rule='{rich}' --permanent"),
             "sudo firewall-cmd --reload".into(),
         ];
@@ -264,24 +272,24 @@ pub fn detect_firewall(lan: Option<&LanInterface>) -> FirewallStatus {
             needs_attention: !allowed,
             can_auto_fix: can_auto_fix && which_bin("firewall-cmd"),
             summary: if allowed {
-                format!("firewalld 运行中，已放行局域网 ({cidr}) 互传规则")
+                format!("firewalld 运行中，已放行局域网 ({cidr}) 华为/小米互传规则")
             } else {
-                format!("检测到 firewalld 正在运行，可能拦截华为分享入站连接（网段 {cidr}）")
+                format!("检测到 firewalld 正在运行，可能拦截华为分享 / 小米互传入站连接（网段 {cidr}）")
             },
             commands: cmds,
         };
     }
 
     if ufw_running() {
-        let key = format!("ufw:{cidr}");
+        let key = format!("v2:ufw:{cidr}");
         let allowed_rules = fs::read_to_string("/etc/ufw/user.rules")
             .ok()
-            .map(|s| s.contains("5684") && s.contains(&cidr))
+            .map(|s| s.contains("5684") && s.contains("5353") && s.contains(&cidr))
             .unwrap_or(false);
         let allowed = allowed_rules || has_marker(&key);
-        let tcp_cmd = match iface {
-            Some(i) => format!("sudo ufw allow in on {i} from {cidr} proto tcp"),
-            None => format!("sudo ufw allow from {cidr} proto tcp"),
+        let lan_cmd = match iface {
+            Some(i) => format!("sudo ufw allow in on {i} from {cidr}"),
+            None => format!("sudo ufw allow from {cidr}"),
         };
         return FirewallStatus {
             backend: "ufw".into(),
@@ -289,11 +297,11 @@ pub fn detect_firewall(lan: Option<&LanInterface>) -> FirewallStatus {
             needs_attention: !allowed,
             can_auto_fix: can_auto_fix && which_bin("ufw"),
             summary: if allowed {
-                format!("UFW 防火墙运行中，已放行局域网 ({cidr}) 互传规则")
+                format!("UFW 防火墙运行中，已放行局域网 ({cidr}) 华为/小米互传规则")
             } else {
-                format!("检测到 UFW 防火墙已启用，可能拦截华为分享入站连接（网段 {cidr}）")
+                format!("检测到 UFW 防火墙已启用，可能拦截华为分享 / 小米互传入站连接（网段 {cidr}）")
             },
-            commands: vec!["sudo ufw allow 5684/udp".into(), tcp_cmd],
+            commands: vec!["sudo ufw allow 5684/udp && sudo ufw allow 5353/udp".into(), lan_cmd],
         };
     }
 
@@ -311,7 +319,7 @@ pub fn dismiss_firewall(lan: Option<&LanInterface>) -> Result<()> {
     let st = detect_firewall(lan);
     if st.backend != "none" {
         let cidr = lan.map(|l| l.cidr()).unwrap_or_else(|| "192.168.0.0/16".into());
-        record_marker(&format!("{}:{cidr}", st.backend))?;
+        record_marker(&format!("v2:{}:{cidr}", st.backend))?;
     }
     Ok(())
 }
@@ -331,7 +339,7 @@ pub fn apply_firewall_fix(lan: &LanInterface) -> Result<String> {
         && kylin_firewall_running(&kf)
     {
         let script = format!(
-            "{kf} -D LinDrop-UDP >/dev/null 2>&1 || true; {kf} -D LinDrop-TCP >/dev/null 2>&1 || true; {kf} -A LinDrop-UDP -d inbound -m all -p udp -L 5684 -a allow && {kf} -A LinDrop-TCP -d inbound -m all -p tcp -r {ip_range} -a allow"
+            "{kf} -D LinDrop-UDP >/dev/null 2>&1 || true; {kf} -D LinDrop-TCP >/dev/null 2>&1 || true; {kf} -D LinDrop-LAN >/dev/null 2>&1 || true; {kf} -A LinDrop-UDP -d inbound -m all -p udp -L 5684,5353 -a allow && {kf} -A LinDrop-LAN -d inbound -m all -p all -r {ip_range} -a allow"
         );
         let out = Command::new("pkexec")
             .args(["/bin/sh", "-c", &script])
@@ -344,18 +352,16 @@ pub fn apply_firewall_fix(lan: &LanInterface) -> Result<String> {
                 if err.is_empty() { "用户取消或权限不足" } else { &err }
             );
         }
-        let _ = record_marker(&format!("kylin-firewall:{cidr}"));
+        let _ = record_marker(&format!("v2:kylin-firewall:{cidr}"));
         return Ok(format!(
-            "已通过银河麒麟防火墙自动放行 UDP 5684 与局域网 {ip_range} TCP 传输"
+            "已通过银河麒麟防火墙自动放行 UDP 5684/5353 与局域网 {ip_range} 互传"
         ));
     }
 
     if firewalld_running() {
-        let rich = format!(
-            "rule family=\"ipv4\" source address=\"{cidr}\" protocol value=\"tcp\" accept"
-        );
+        let rich = format!("rule family=\"ipv4\" source address=\"{cidr}\" accept");
         let script = format!(
-            "firewall-cmd --add-port=5684/udp --permanent && firewall-cmd --add-rich-rule='{rich}' --permanent && firewall-cmd --reload"
+            "firewall-cmd --add-port=5684/udp --add-port=5353/udp --permanent && firewall-cmd --add-rich-rule='{rich}' --permanent && firewall-cmd --reload"
         );
         let out = Command::new("pkexec")
             .args(["/bin/sh", "-c", &script])
@@ -365,13 +371,13 @@ pub fn apply_firewall_fix(lan: &LanInterface) -> Result<String> {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             bail!("firewalld 放行未完成: {}", if err.is_empty() { "用户取消或权限不足" } else { &err });
         }
-        let _ = record_marker(&format!("firewalld:{cidr}"));
-        return Ok(format!("已通过 firewalld 自动放行 UDP 5684 与局域网 {cidr} TCP 传输"));
+        let _ = record_marker(&format!("v2:firewalld:{cidr}"));
+        return Ok(format!("已通过 firewalld 自动放行 UDP 5684/5353 与局域网 {cidr} 互传"));
     }
 
     if ufw_running() {
         let script = format!(
-            "ufw allow 5684/udp && ufw allow in on {} from {} proto tcp",
+            "ufw allow 5684/udp && ufw allow 5353/udp && ufw allow in on {} from {}",
             lan.name, cidr
         );
         let out = Command::new("pkexec")
@@ -382,8 +388,8 @@ pub fn apply_firewall_fix(lan: &LanInterface) -> Result<String> {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
             bail!("UFW 放行未完成: {}", if err.is_empty() { "用户取消或权限不足" } else { &err });
         }
-        let _ = record_marker(&format!("ufw:{cidr}"));
-        return Ok(format!("已通过 UFW 自动放行 UDP 5684 与网卡 {} ({cidr}) TCP 传输", lan.name));
+        let _ = record_marker(&format!("v2:ufw:{cidr}"));
+        return Ok(format!("已通过 UFW 自动放行 UDP 5684/5353 与网卡 {} ({cidr}) 互传", lan.name));
     }
 
     Ok("当前未检测到开启中的防火墙，无需放行".into())
@@ -405,7 +411,7 @@ mod tests {
         let blocked = "public (active)\n  ports: 22/tcp\n  rich rules:\n";
         assert!(!parse_firewalld_allows(blocked, "192.168.2.0/23"));
 
-        let allowed = "public (active)\n  ports: 5684/udp\n  rich rules:\n\trule family=\"ipv4\" source address=\"192.168.2.0/23\" protocol value=\"tcp\" accept\n";
+        let allowed = "public (active)\n  ports: 5684/udp 5353/udp\n  rich rules:\n\trule family=\"ipv4\" source address=\"192.168.2.0/23\" accept\n";
         assert!(parse_firewalld_allows(allowed, "192.168.2.0/23"));
 
         let trusted = "trusted (active)\n  target: ACCEPT\n";
@@ -422,7 +428,7 @@ mod tests {
         let empty_rules = "rule_name | program | direction | mode | proto | local-IP | local-ports | remote-IP | remote-ports | action | status\n奇安信可信浏览器 qaxbrowser all all all all all all all allow on\nSSHD all all private tcp all 22 all all allow on\n";
         assert!(!parse_kylin_rules_allows(empty_rules, "192.168.2.0-192.168.3.255"));
 
-        let ok_rules = "LinDrop-UDP all inbound all udp all 5684 all all allow on\nLinDrop-TCP all inbound all tcp all all 192.168.2.0-192.168.3.255 all allow on\n";
+        let ok_rules = "LinDrop-UDP all inbound all udp all 5684,5353 all all allow on\nLinDrop-LAN all inbound all all all all 192.168.2.0-192.168.3.255 all allow on\n";
         assert!(parse_kylin_rules_allows(ok_rules, "192.168.2.0-192.168.3.255"));
     }
 }

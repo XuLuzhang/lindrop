@@ -37,13 +37,13 @@
 
 ---
 
-## Milestone 2：小米互传（Lyra mDNS + UDP）
+## Milestone 2：小米互传（Lyra mDNS + UDP/KCP + Express，已完成）
 
-**目标**：补齐小米 / Redmi（HyperOS）同局域网原生双向互传。
+**目标**：补齐小米 / Redmi（HyperOS / MIUI）同局域网原生双向互传。
 
-- [ ] `src/protocol/lyra/`：基于 `mdns-sd` 实现 `_lyra-mdns._udp.local.` 注册与扫描
-- [ ] 实现 Lyra UDP/KCP 帧编解码、控制通道握手、多文件流式接收与发送
-- [ ] 复用上游 Python 测试向量进行回环互测，补齐实机兼容性记录
+- [x] `src/protocol/lyra/mdns.rs`：纯 Rust 实现 `_lyra-mdns._udp.local.` mDNS 扫描、多播应答与 TTL=0 下线广播（与 `avahi-daemon` 和平共存）
+- [x] `src/protocol/lyra/{control,session,express,receive,send}.rs`：实现 Lyra KCP 控制通道、P-256 ECDH + HKDF-SHA256 握手、次级加密 Lane 与单文件/批量多文件（最多 256 个）AES-128-GCM TCP 流式收发
+- [x] 补齐 mDNS 发现、P-256 ECDH、批量接收与批量发送全链路回环单元测试，并集成防火墙 `5353/udp` + 局域网放行与前端 MI 品牌展示
 
 ---
 

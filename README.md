@@ -5,7 +5,7 @@
 <h1 align="center">LinDrop（灵传）</h1>
 
 <p align="center">
-  <b>面向 Linux 桌面的 Rust 原生局域网文件互传工具 —— 让华为手机无需安装任何 App，通过系统自带「华为分享」直接与 Linux 电脑双向高速互传。</b>
+  <b>面向 Linux 桌面的 Rust 原生局域网文件互传工具 —— 让华为、小米手机无需安装任何 App，通过系统自带「华为分享 / 小米互传」直接与 Linux 电脑双向高速互传。</b>
 </p>
 
 > 已在 **Ubuntu 26.04（GNOME 50 / Wayland）** 与 **银河麒麟桌面操作系统 V10 SP1（UKUI）** 上实机双向验证通过。
@@ -28,7 +28,7 @@
 
 ## 核心特性
 
-- **手机端零安装、无需 Wi-Fi / 蓝牙**：支持鸿蒙 HarmonyOS 5 / 6 / 7 纯局域网协议（CoAP UDP 5684 + RSA-2048 / AES-GCM / DFile），台式机插有线网线即可使用。
+- **手机端零安装、无需 Wi-Fi / 蓝牙**：支持 **华为分享**（HarmonyOS 5/6/7，CoAP UDP 5684 + RSA-2048/AES-GCM/DFile）与 **小米互传**（HyperOS / MIUI，纯 Rust mDNS 5353 + KCP + P-256 ECDH + HKDF-SHA256 + AES-GCM Express），台式机插有线网线即可双向直传单文件与批量文件。
 - **极致轻量与零依赖**：核心守护进程 `lindrop` 纯 Rust 静态链接（`musl`），常驻内存仅约 **7~10 MB**，零 Python / OpenSSL / GTK 动态库依赖。
 - **独立原生控制面板（不依赖浏览器）**：配套 `lindrop-app`（1.3 MB）采用双 ABI `dlopen` 动态加载，**同一份二进制同时兼容 `libwebkit2gtk-4.1`（Ubuntu 24.04+/麒麟 V11）与 `libwebkit2gtk-4.0`（银河麒麟 V10 SP1 / UOS / Ubuntu 20.04~22.04）**，内置原生 GTK3 文件/目录选择器。
 - **全桌面原生集成**：

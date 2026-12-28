@@ -54,6 +54,8 @@ pub struct PeerInfo {
     pub host: String,
     pub port: u16,
     pub protocol: String,
+    #[serde(default)]
+    pub medium: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +111,8 @@ pub struct StatusPayload {
     pub interface: Option<String>,
     pub address: Option<String>,
     pub huawei_udp_active: bool,
+    #[serde(default)]
+    pub lyra_active: bool,
     pub peer_count: usize,
     pub trusted_count: usize,
     pub last_sender: Option<LastSenderInfo>,

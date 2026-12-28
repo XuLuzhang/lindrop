@@ -86,7 +86,7 @@
     if (sig === lastPeersSig) return;
     lastPeersSig = sig;
     if (!peers.length) {
-      box.innerHTML = `<div class="empty-hint">暂未发现附近设备。请确保手机与电脑在同一局域网，手机亮屏并开启「华为分享」。</div>`;
+      box.innerHTML = `<div class="empty-hint">暂未发现附近设备。请确保手机与电脑在同一局域网，手机亮屏并开启「华为分享」或「小米互传」。</div>`;
       selectedPeer = null;
       renderFiles();
       return;
@@ -96,12 +96,15 @@
     }
     box.innerHTML = peers.map((p) => {
       const sel = p.id === selectedPeer ? "selected" : "";
-      const initials = (p.brand || "H").slice(0, 1).toUpperCase();
+      const isMi = p.protocol === "lyra" || (p.brand || "").toLowerCase() === "xiaomi";
+      const initials = isMi ? "MI" : (p.brand || "H").slice(0, 1).toUpperCase();
+      const avClass = isMi ? "peer-avatar peer-avatar-xiaomi" : "peer-avatar";
+      const protoLabel = isMi ? "小米互传" : "华为分享";
       return `<div class="peer-card ${sel}" data-id="${esc(p.id)}">
-        <div class="peer-avatar">${esc(initials)}</div>
+        <div class="${avClass}">${esc(initials)}</div>
         <div style="min-width:0;flex:1">
           <div class="peer-name">${esc(p.name)}</div>
-          <div class="peer-sub">${esc(p.brand)} · ${esc(p.kind)} · ${esc(p.host)}</div>
+          <div class="peer-sub">${protoLabel} · ${esc(p.kind)} · ${esc(p.host)}</div>
         </div>
         <button class="peer-block-btn" title="加入黑名单，不再显示此设备" data-block-id="${esc(p.id)}" data-block-name="${esc(p.name)}" data-block-brand="${esc(p.brand)}">拉黑</button>
       </div>`;
