@@ -9,6 +9,7 @@
 </p>
 
 > 已在 **Ubuntu 26.04（GNOME 50 / Wayland）** 与 **银河麒麟桌面操作系统 V10 SP1（UKUI）** 上实机双向验证通过。
+> 开源仓库：[GitHub 主仓](https://github.com/XuLuzhang/lindrop) · [Gitee 国内镜像](https://gitee.com/xu-luzhang/lindrop)
 
 ## 界面预览
 
@@ -65,6 +66,8 @@ cd lindrop-linux-x86_64
 
 ```bash
 git clone https://github.com/XuLuzhang/lindrop.git
+# 国内加速克隆（Gitee 镜像）：
+# git clone https://gitee.com/xu-luzhang/lindrop.git
 cd lindrop
 cargo test --release
 cargo build --release --bins

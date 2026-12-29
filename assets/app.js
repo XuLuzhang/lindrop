@@ -539,6 +539,9 @@
   $("btn-open-github").addEventListener("click", () => {
     api("/api/open-url", "POST", { url: "https://github.com/XuLuzhang/lindrop" });
   });
+  $("btn-open-mirror").addEventListener("click", () => {
+    api("/api/open-url", "POST", { url: "https://gitee.com/xu-luzhang/lindrop" });
+  });
   $("btn-open-issues").addEventListener("click", () => {
     api("/api/open-url", "POST", { url: "https://github.com/XuLuzhang/lindrop/issues/new" });
   });
