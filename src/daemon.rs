@@ -14,15 +14,16 @@ use crate::ipc::{InstanceLock, LastSenderInfo, PeerInfo, RpcRequest, RpcResponse
 use crate::logging::ErrorReportInfo;
 use crate::net::{LanInterface, primary_lan_interface};
 use crate::protocol::huawei::coap::{
-    bind_discovery_socket, build_advertisement, build_coap_ack, decode_advertisement,
-    send_broadcast_and_multicast,
+    bind_discovery_socket, bind_discovery_tx_socket, build_advertisement, build_coap_ack,
+    decode_advertisement, send_broadcast_and_multicast,
 };
 use crate::protocol::huawei::crypto::Identity;
 use crate::protocol::huawei::receive::receive_session;
 use crate::protocol::huawei::send::send_files;
 use crate::protocol::lyra::mdns::{
-    MDNS_ADDR, MDNS_PORT, LyraMdnsEvent, bind_mdns_socket, build_advertisement_packet,
-    build_ptr_query, match_lyra_query, mdns_host_label, parse_mdns_events, truncate_lyra_label,
+    MDNS_ADDR, MDNS_PORT, LyraMdnsEvent, bind_mdns_socket, bind_mdns_tx_socket,
+    build_advertisement_packet, build_ptr_query, match_lyra_query, mdns_host_label,
+    parse_mdns_events, truncate_lyra_label,
 };
 use crate::protocol::lyra::receive::{is_eligible_initial_packet, receive_lyra_session};
 use crate::protocol::lyra::send::send_lyra_files;
@@ -1008,6 +1009,7 @@ pub async fn run_daemon(
                 continue;
             }
         };
+        let coap_tx = bind_discovery_tx_socket(&lan).ok();
 
         let mdns_sock = match bind_mdns_socket(&lan) {
             Ok(s) => {
@@ -1018,6 +1020,20 @@ pub async fn run_daemon(
                 warn!("小米互传 mDNS 5353 绑定失败（华为分享仍正常运行）: {e}");
                 None
             }
+        };
+        let mdns_tx = if mdns_sock.is_some() {
+            match bind_mdns_tx_socket(&lan) {
+                Ok(s) => {
+                    info!("[mDNS 5353] 已绑定独立源地址 {}:5353（免疫 Clash/VPN TUN 组播劫持）", lan.address);
+                    Some(s)
+                }
+                Err(e) => {
+                    warn!("[mDNS 5353] 绑定独立源地址 {}:5353 失败，回退默认发送套接字: {e}", lan.address);
+                    None
+                }
+            }
+        } else {
+            None
         };
         let mdns_dest = SocketAddr::V4(SocketAddrV4::new(MDNS_ADDR, MDNS_PORT));
         let mut lyra_rx: Option<(tokio::net::UdpSocket, [u8; 4], u16)> = None;
@@ -1057,6 +1073,7 @@ pub async fn run_daemon(
 
         let mut recv_buf = [0u8; 8192];
         let mut mdns_buf = [0u8; 9001];
+        let mut mdns_tx_buf = [0u8; 9001];
         let mut lyra_buf = [0u8; 4096];
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         let mut coap_tick_idx: u64 = 0;
@@ -1088,7 +1105,7 @@ pub async fn run_daemon(
                         let discovering = (coap_tick_idx % 2) == 1;
                         coap_tick_idx = coap_tick_idx.wrapping_add(1);
                         let pkt = build_advertisement(lan.address, tcp_port, &recv_id, &dev_name, discovering);
-                        send_broadcast_and_multicast(&udp_sock, &lan, &pkt).await;
+                        send_broadcast_and_multicast(coap_tx.as_ref().unwrap_or(&udp_sock), &lan, &pkt).await;
                     }
                 }
                 res = udp_sock.recv_from(&mut recv_buf) => {
@@ -1144,12 +1161,16 @@ pub async fn run_daemon(
                                 (st.cfg.name.clone(), st.identity.recv_identity.clone())
                             };
                             let pkt = build_advertisement(lan.address, tcp_port, &recv_id, &dev_name, false);
-                            let _ = udp_sock.send_to(&pkt, SocketAddr::V4(SocketAddrV4::new(peer.host, 5684))).await;
+                            let _ = coap_tx
+                                .as_ref()
+                                .unwrap_or(&udp_sock)
+                                .send_to(&pkt, SocketAddr::V4(SocketAddrV4::new(peer.host, 5684)))
+                                .await;
                         }
                     }
                 }
                 _ = lyra_wake.notified() => {
-                    if let Some(ref ms) = mdns_sock {
+                    if let Some(ms) = mdns_tx.as_ref().or(mdns_sock.as_ref()) {
                         let (busy, dev_name, trusted_only, xiaomi_enabled) = {
                             let st = state.read().await;
                             (st.busy.load(Ordering::Acquire), st.cfg.name.clone(), st.cfg.trusted_only, st.cfg.xiaomi_enabled)
@@ -1168,7 +1189,7 @@ pub async fn run_daemon(
                     }
                 }
                 _ = lyra_tick.tick() => {
-                    if let Some(ref ms) = mdns_sock {
+                    if let Some(ms) = mdns_tx.as_ref().or(mdns_sock.as_ref()) {
                         let (busy, dev_name, trusted_only, xiaomi_enabled) = {
                             let st = state.read().await;
                             (
@@ -1203,17 +1224,27 @@ pub async fn run_daemon(
                     }
                 }
                 res = async {
-                    match mdns_sock.as_ref() {
-                        Some(s) => s.recv_from(&mut mdns_buf).await,
-                        None => std::future::pending().await,
+                    tokio::select! {
+                        r = async {
+                            match mdns_sock.as_ref() {
+                                Some(s) => s.recv_from(&mut mdns_buf).await.map(|(n, a)| (true, n, a)),
+                                None => std::future::pending().await,
+                            }
+                        } => r,
+                        r = async {
+                            match mdns_tx.as_ref() {
+                                Some(s) => s.recv_from(&mut mdns_tx_buf).await.map(|(n, a)| (false, n, a)),
+                                None => std::future::pending().await,
+                            }
+                        } => r,
                     }
                 } => {
-                    if let Ok((n, SocketAddr::V4(src))) = res {
-                        let pkt = &mdns_buf[..n];
+                    if let Ok((from_mcast, n, SocketAddr::V4(src))) = res {
+                        let pkt = if from_mcast { &mdns_buf[..n] } else { &mdns_tx_buf[..n] };
                         let src_ip = *src.ip();
                         if lan.contains(src_ip)
                             && src_ip != lan.address
-                            && let Some(ref ms) = mdns_sock
+                            && let Some(ms) = mdns_tx.as_ref().or(mdns_sock.as_ref())
                             && let Some((_, id, port)) = lyra_rx.as_ref()
                             && let Some(wants_unicast) = match_lyra_query(pkt, Some(&mdns_host_label(*id)))
                         {
@@ -1317,7 +1348,7 @@ pub async fn run_daemon(
                             && let Some((rx_sock, rx_id, rx_port)) = lyra_rx.take()
                         {
                             let label = truncate_lyra_label(&dev_name);
-                            if let Some(ref ms) = mdns_sock {
+                            if let Some(ms) = mdns_tx.as_ref().or(mdns_sock.as_ref()) {
                                 let bye = build_advertisement_packet(rx_id, lan.address, rx_port, &label, 0);
                                 let _ = ms.send_to(&bye, mdns_dest).await;
                             }
@@ -1343,7 +1374,7 @@ pub async fn run_daemon(
             }
         };
 
-        if let Some(ref ms) = mdns_sock
+        if let Some(ms) = mdns_tx.as_ref().or(mdns_sock.as_ref())
             && let Some((_, old_id, old_port)) = lyra_rx.take()
         {
             let dev_name = state.read().await.cfg.name.clone();

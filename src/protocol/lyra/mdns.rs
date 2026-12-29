@@ -569,3 +569,31 @@ pub fn bind_mdns_socket(lan: &LanInterface) -> Result<UdpSocket> {
     let std_sock: std::net::UdpSocket = sock.into();
     UdpSocket::from_std(std_sock).context("convert mDNS socket to tokio")
 }
+
+/// Bind a companion mDNS UDP 5353 socket explicitly bound to `lan.address:5353`.
+///
+/// Using an explicit LAN source IP (instead of `0.0.0.0`) prevents VPN/proxy TUN policy rules
+/// (such as Clash/Mihomo `from 0.0.0.0 iif lo lookup 2022`) from hijacking outgoing `224.0.0.251`
+/// multicast packets into a virtual TUN interface, and also captures unicast mDNS replies.
+pub fn bind_mdns_tx_socket(lan: &LanInterface) -> Result<UdpSocket> {
+    let bind_addr = SocketAddr::V4(SocketAddrV4::new(lan.address, MDNS_PORT));
+    let try_bind = |reuse_port: bool| -> Result<Socket> {
+        let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+        sock.set_reuse_address(true)?;
+        #[cfg(unix)]
+        if reuse_port {
+            let _ = sock.set_reuse_port(true);
+        }
+        sock.bind(&bind_addr.into())?;
+        Ok(sock)
+    };
+    let sock = try_bind(false)
+        .or_else(|_| try_bind(true))
+        .with_context(|| format!("bind mDNS TX {}:{}", lan.address, MDNS_PORT))?;
+    let _ = sock.set_multicast_if_v4(&lan.address);
+    let _ = sock.set_multicast_ttl_v4(255);
+    let _ = sock.set_multicast_loop_v4(false);
+    sock.set_nonblocking(true)?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    UdpSocket::from_std(std_sock).context("convert mDNS TX socket to tokio")
+}

@@ -251,6 +251,20 @@ pub fn bind_discovery_socket(lan: &LanInterface) -> Result<UdpSocket> {
     UdpSocket::from_std(std_sock).context("wrap tokio UdpSocket")
 }
 
+/// Bind a companion CoAP TX socket on `lan.address:5684` so outgoing `224.0.0.1` multicast
+/// uses an explicit LAN source IP and bypasses VPN/Clash TUN policy routing (`from 0.0.0.0`).
+pub fn bind_discovery_tx_socket(lan: &LanInterface) -> Result<UdpSocket> {
+    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    sock.set_reuse_address(true)?;
+    sock.set_broadcast(true)?;
+    sock.bind(&SocketAddrV4::new(lan.address, HUAWEI_DISCOVERY_PORT).into())
+        .with_context(|| format!("bind CoAP TX {}:{}", lan.address, HUAWEI_DISCOVERY_PORT))?;
+    let _ = sock.set_multicast_if_v4(&lan.address);
+    sock.set_nonblocking(true)?;
+    let std_sock: std::net::UdpSocket = sock.into();
+    UdpSocket::from_std(std_sock).context("wrap tokio CoAP TX UdpSocket")
+}
+
 pub async fn send_broadcast_and_multicast(sock: &UdpSocket, lan: &LanInterface, packet: &[u8]) {
     let bcast = SocketAddr::V4(SocketAddrV4::new(lan.broadcast_addr(), HUAWEI_DISCOVERY_PORT));
     let mcast = SocketAddr::V4(SocketAddrV4::new(MULTICAST_ADDR, HUAWEI_DISCOVERY_PORT));
