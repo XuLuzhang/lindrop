@@ -142,6 +142,7 @@ fn point_in_triangle(px: f32, py: f32, a: (f32, f32), b: (f32, f32), c: (f32, f3
 }
 
 fn spawn_reaped(mut cmd: Command) -> bool {
+    crate::desktop::apply_gui_env_std(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -300,7 +301,9 @@ impl Tray for LinDropTray {
 
 pub struct TrayController {
     snapshot: Arc<Mutex<TraySnapshot>>,
-    handle: Option<Handle<LinDropTray>>,
+    cmd_tx: UnboundedSender<TrayCommand>,
+    handle: tokio::sync::Mutex<Option<Handle<LinDropTray>>>,
+    last_retry: tokio::sync::Mutex<std::time::Instant>,
 }
 
 impl TrayController {
@@ -308,7 +311,7 @@ impl TrayController {
         let snapshot = Arc::new(Mutex::new(initial));
         let tray = LinDropTray {
             snapshot: Arc::clone(&snapshot),
-            cmd_tx,
+            cmd_tx: cmd_tx.clone(),
             icon_pixmap: vec![render_tray_icon(32), render_tray_icon(64)],
         };
         let handle = match tray.spawn().await {
@@ -317,24 +320,45 @@ impl TrayController {
                 Some(h)
             }
             Err(e) => {
-                tracing::warn!("[系统托盘] 未能注册托盘图标（无图形会话或缺少托盘扩展）: {e}");
+                tracing::warn!("[系统托盘] 桌面托盘服务暂未就绪（将在后台自动重试注册）: {e}");
                 None
             }
         };
-        Self { snapshot, handle }
+        Self {
+            snapshot,
+            cmd_tx,
+            handle: tokio::sync::Mutex::new(handle),
+            last_retry: tokio::sync::Mutex::new(std::time::Instant::now()),
+        }
     }
 
     pub async fn update(&self, snap: TraySnapshot) {
         if let Ok(mut guard) = self.snapshot.lock() {
             *guard = snap;
         }
-        if let Some(ref h) = self.handle {
+        let mut guard = self.handle.lock().await;
+        if let Some(ref h) = *guard {
             h.update(|_| {}).await;
+            return;
+        }
+        let mut lr = self.last_retry.lock().await;
+        if lr.elapsed() < std::time::Duration::from_secs(6) {
+            return;
+        }
+        *lr = std::time::Instant::now();
+        let tray = LinDropTray {
+            snapshot: Arc::clone(&self.snapshot),
+            cmd_tx: self.cmd_tx.clone(),
+            icon_pixmap: vec![render_tray_icon(32), render_tray_icon(64)],
+        };
+        if let Ok(h) = tray.spawn().await {
+            tracing::info!("[系统托盘] 桌面已就绪，已自动注册 StatusNotifierItem 托盘图标");
+            *guard = Some(h);
         }
     }
 
     pub async fn shutdown(&self) {
-        if let Some(ref h) = self.handle {
+        if let Some(ref h) = *self.handle.lock().await {
             h.shutdown().await;
         }
     }

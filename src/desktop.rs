@@ -50,6 +50,67 @@ struct NotifierInner {
     feedback_map: Mutex<HashMap<u32, (String, PathBuf, String)>>,
 }
 
+/// Dynamically resolve graphical session variables (`DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`, etc.).
+/// Essential when `systemd --user` starts `lindrop` at login before GNOME/UKUI imports GUI env vars.
+pub fn resolve_gui_env() -> Vec<(String, String)> {
+    const KEYS: &[&str] = &[
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_TYPE",
+        "XAUTHORITY",
+        "DBUS_SESSION_BUS_ADDRESS",
+    ];
+    let mut map: HashMap<String, String> = HashMap::new();
+    for &k in KEYS {
+        if let Ok(v) = std::env::var(k)
+            && !v.is_empty()
+        {
+            map.insert(k.to_string(), v);
+        }
+    }
+    if !map.contains_key("DISPLAY") && !map.contains_key("WAYLAND_DISPLAY") {
+        if let Ok(out) = std::process::Command::new("systemctl")
+            .args(["--user", "show-environment"])
+            .output()
+            && out.status.success()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some((k, v)) = line.split_once('=')
+                    && KEYS.contains(&k)
+                    && !v.is_empty()
+                {
+                    map.entry(k.to_string()).or_insert_with(|| v.to_string());
+                }
+            }
+        }
+    }
+    if !map.contains_key("WAYLAND_DISPLAY") {
+        let rt = std::env::var("XDG_RUNTIME_DIR")
+            .unwrap_or_else(|_| format!("/run/user/{}", unsafe { libc::geteuid() }));
+        if Path::new(&rt).join("wayland-0").exists() {
+            map.insert("WAYLAND_DISPLAY".into(), "wayland-0".into());
+        }
+    }
+    if !map.contains_key("DISPLAY") && Path::new("/tmp/.X11-unix/X0").exists() {
+        map.insert("DISPLAY".into(), ":0".into());
+    }
+    map.into_iter().collect()
+}
+
+pub fn apply_gui_env_std(cmd: &mut std::process::Command) {
+    for (k, v) in resolve_gui_env() {
+        cmd.env(k, v);
+    }
+}
+
+fn apply_gui_env_tokio(cmd: &mut Command, env: &[(String, String)]) {
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+}
+
 impl DesktopNotifier {
     pub fn new() -> Self {
         Self {
@@ -63,7 +124,9 @@ impl DesktopNotifier {
     }
 
     pub fn has_gui_session() -> bool {
-        std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+        let env = resolve_gui_env();
+        env.iter()
+            .any(|(k, _)| matches!(k.as_str(), "DISPLAY" | "WAYLAND_DISPLAY" | "DBUS_SESSION_BUS_ADDRESS"))
     }
 
     async fn connection(&self) -> Option<Connection> {
@@ -110,7 +173,10 @@ impl DesktopNotifier {
                             tokio::spawn(async move {
                                 reveal_files_with_conn(Some(&c), &[bundle_path], &parent_dir).await;
                                 if open_mail {
-                                    let _ = Command::new("xdg-open").arg(&mailto_url).status().await;
+                                    let gui_env = resolve_gui_env();
+                                    let mut c = Command::new("xdg-open");
+                                    apply_gui_env_tokio(&mut c, &gui_env);
+                                    let _ = c.arg(&mailto_url).status().await;
                                 }
                             });
                         }
@@ -327,11 +393,19 @@ impl DesktopNotifier {
 }
 
 async fn ask_dialog_fallback(title: &str, body: &str, timeout: Duration) -> Option<bool> {
+    let gui_env = resolve_gui_env();
+    let has_display = gui_env
+        .iter()
+        .any(|(k, _)| k == "DISPLAY" || k == "WAYLAND_DISPLAY");
+    if !has_display {
+        return None;
+    }
     let secs = timeout.as_secs().max(1).to_string();
     if let Ok(exe) = std::env::current_exe() {
         let app = exe.with_file_name("lindrop-app");
         if app.is_file() {
             let mut cmd = Command::new(app);
+            apply_gui_env_tokio(&mut cmd, &gui_env);
             cmd.kill_on_drop(true)
                 .args(["--confirm", title, body, &secs]);
             match tokio::time::timeout(timeout + Duration::from_secs(3), cmd.status()).await {
@@ -346,6 +420,7 @@ async fn ask_dialog_fallback(title: &str, body: &str, timeout: Duration) -> Opti
         }
     }
     let mut zenity = Command::new("zenity");
+    apply_gui_env_tokio(&mut zenity, &gui_env);
     zenity
         .kill_on_drop(true)
         .args([
@@ -364,6 +439,7 @@ async fn ask_dialog_fallback(title: &str, body: &str, timeout: Duration) -> Opti
     }
     let safe_body = escape_markup(body);
     let mut kdialog = Command::new("kdialog");
+    apply_gui_env_tokio(&mut kdialog, &gui_env);
     kdialog
         .kill_on_drop(true)
         .args(["--title", title, "--yesno", &safe_body]);

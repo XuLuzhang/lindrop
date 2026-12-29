@@ -648,6 +648,7 @@ fn check_latest_release() -> Value {
 }
 
 fn spawn_reaped(mut cmd: Command) -> bool {
+    crate::desktop::apply_gui_env_std(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -685,6 +686,7 @@ fn pick_folder_dialog(initial: &str) -> Option<String> {
     let valid_dir = validate_existing_dir(initial);
     if let Some(app) = find_lindrop_app_bin() {
         let mut cmd = Command::new(app);
+        crate::desktop::apply_gui_env_std(&mut cmd);
         cmd.arg("--pick-folder");
         if let Some(ref d) = valid_dir {
             cmd.arg(d);
@@ -697,6 +699,7 @@ fn pick_folder_dialog(initial: &str) -> Option<String> {
         }
     }
     let mut zcmd = Command::new("zenity");
+    crate::desktop::apply_gui_env_std(&mut zcmd);
     zcmd.args(["--file-selection", "--directory", "--title=选择默认保存目录"]);
     if let Some(ref d) = valid_dir {
         let mut s = d.to_string_lossy().into_owned();
@@ -714,6 +717,7 @@ fn pick_folder_dialog(initial: &str) -> Option<String> {
         }
     }
     let mut kcmd = Command::new("kdialog");
+    crate::desktop::apply_gui_env_std(&mut kcmd);
     kcmd.arg("--getexistingdirectory");
     if let Some(ref d) = valid_dir {
         kcmd.arg(d);
@@ -733,18 +737,23 @@ fn pick_folder_dialog(initial: &str) -> Option<String> {
 }
 
 fn pick_files_dialog() -> Vec<String> {
-    if let Some(app) = find_lindrop_app_bin()
-        && let Ok(out) = Command::new(app).arg("--pick-files").output()
-        && out.status.success()
-    {
-        return String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
-            .collect();
+    if let Some(app) = find_lindrop_app_bin() {
+        let mut cmd = Command::new(app);
+        crate::desktop::apply_gui_env_std(&mut cmd);
+        if let Ok(out) = cmd.arg("--pick-files").output()
+            && out.status.success()
+        {
+            return String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+        }
     }
-    if let Ok(out) = Command::new("zenity")
+    let mut zcmd = Command::new("zenity");
+    crate::desktop::apply_gui_env_std(&mut zcmd);
+    if let Ok(out) = zcmd
         .args(["--file-selection", "--multiple", "--separator=\n", "--title=选择要发送到手机的文件"])
         .output()
         && out.status.success()
@@ -756,7 +765,9 @@ fn pick_files_dialog() -> Vec<String> {
             .map(String::from)
             .collect();
     }
-    if let Ok(out) = Command::new("kdialog")
+    let mut kcmd = Command::new("kdialog");
+    crate::desktop::apply_gui_env_std(&mut kcmd);
+    if let Ok(out) = kcmd
         .args(["--getopenfilename", "--multiple", "--separate-output", "--title", "选择要发送到手机的文件"])
         .output()
         && out.status.success()
